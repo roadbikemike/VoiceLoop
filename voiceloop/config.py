@@ -1,0 +1,77 @@
+"""Settings. Defaults below, overridden by config.toml in the project folder (optional), overridden by the
+environment variables listed in ENV (the same names the old wake.py used)."""
+import dataclasses
+import os
+import tomllib
+from dataclasses import dataclass, field
+
+from . import HERE
+
+
+@dataclass
+class Settings:
+    # language model
+    model: str = "qwen3.6:35b"
+    ollama_url: str = "http://localhost:11434"
+    num_ctx: int = 8192               # never change between requests: Ollama reloads the model (11-14 s)
+    history_chars: int = 16000        # ~4.5k tokens of conversation, leaving room for the answer
+    max_turns: int = 10               # back-and-forths kept in one conversation
+    holiday_country: str = "US"       # calendar skill: country code for holidays
+    home_city: str = ""               # e.g. "Portland, Oregon" for "what's the weather?"
+    # skills
+    use_tools: bool = True            # internet lookups
+    mcp_url: str = "https://search.parallel.ai/mcp"  # free keyless web search MCP; "" = off
+    mcp_result_chars: int = 3500      # search text handed to the model (newest first); more = slower
+    use_memory: bool = True
+    memory_max: int = 200
+    memory_prompt_chars: int = 4000
+    disabled_skills: list = field(default_factory=list)
+    # speech
+    whisper: str = "mlx-community/whisper-large-v3-turbo"
+    tts: str = "kokoro"               # kokoro or say
+    kokoro_voice: str = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
+    say_voice: str = ""               # macOS voice for tts=say, e.g. "Samantha"
+    speak: bool = True
+    first_clause_words: int = 4       # speak the first clause early if it has this many words (0 = off)
+    think_budget_s: float = 0.0       # think this long on reasoning questions before answering (0 = off)
+    # headset front end
+    wake_threshold: float = 0.5
+    silence_ms: int = 700             # quiet time that ends your question
+    no_speech_s: float = 5.0          # give up if you say nothing after the chime
+    max_s: float = 20.0               # longest question
+    followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
+    followup_level: float = 0.35      # a follow-up must be at least this loud vs the voice that woke it
+    followup_min_confidence: float = -1.0  # ...and Whisper at least this sure (avg log-prob; 0 = certain)
+    min_voiced_s: float = 0.3         # less speech than this in a clip = noise
+    # storage
+    db_path: str = os.path.join(HERE, "data", "voiceloop.db")
+
+
+ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
+       "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice",
+       "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MCP_URL": "mcp_url",
+       "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
+       "THINK_BUDGET": "think_budget_s"}
+
+
+def _cast(kind, value):
+    if kind is bool:
+        return str(value).strip().lower() not in ("0", "false", "no", "off", "")
+    return kind(value)
+
+
+def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
+    s = Settings()
+    kinds = {f.name: type(getattr(s, f.name)) for f in dataclasses.fields(s)}
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            for k, v in tomllib.load(f).items():
+                if k not in kinds:
+                    raise ValueError(f"config.toml: unknown setting {k!r}")
+                setattr(s, k, v if kinds[k] is list else _cast(kinds[k], v))
+    for env, name in ENV.items():
+        if env in environ:
+            setattr(s, name, _cast(kinds[name], environ[env]))
+    if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
+        s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
+    return s

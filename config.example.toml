@@ -1,0 +1,42 @@
+# VoiceLoop settings. Copy to config.toml (git-ignored) and uncomment what you want to change.
+# Every option is listed with its default. Environment variables override this file (see ENV in config.py).
+
+# --- language model ---
+# model = "qwen3.6:35b"
+# ollama_url = "http://localhost:11434"
+# num_ctx = 8192    # never change between requests: Ollama reloads the model (11-14 s)
+# history_chars = 16000    # ~4.5k tokens of conversation, leaving room for the answer
+# max_turns = 10    # back-and-forths kept in one conversation
+# holiday_country = "US"    # calendar skill: country code for holidays
+# home_city = ""    # e.g. "Portland, Oregon" for "what's the weather?"
+
+# --- skills ---
+# use_tools = true    # internet lookups
+# mcp_url = "https://search.parallel.ai/mcp"    # free keyless web search MCP; "" = off
+# mcp_result_chars = 3500    # search text handed to the model (newest first); more = slower
+# use_memory = true
+# memory_max = 200
+# memory_prompt_chars = 4000
+# disabled_skills = []
+
+# --- speech ---
+# whisper = "mlx-community/whisper-large-v3-turbo"
+# tts = "kokoro"    # kokoro or say
+# kokoro_voice = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
+# say_voice = ""    # macOS voice for tts=say, e.g. "Samantha"
+# speak = true
+# first_clause_words = 4    # speak the first clause early if it has this many words (0 = off)
+# think_budget_s = 0.0    # think this long on reasoning questions before answering (0 = off)
+
+# --- headset front end ---
+# wake_threshold = 0.5
+# silence_ms = 700    # quiet time that ends your question
+# no_speech_s = 5.0    # give up if you say nothing after the chime
+# max_s = 20.0    # longest question
+# followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
+# followup_level = 0.35    # a follow-up must be at least this loud vs the voice that woke it
+# followup_min_confidence = -1.0    # ...and Whisper at least this sure (avg log-prob; 0 = certain)
+# min_voiced_s = 0.3    # less speech than this in a clip = noise
+
+# --- storage ---
+# db_path = "data/voiceloop.db"    # relative to the project folder; holds your notes, timers and log

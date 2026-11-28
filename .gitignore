@@ -1,0 +1,12 @@
+.venv/
+models/
+__pycache__/
+.pytest_cache/
+*.wav
+.DS_Store
+# personal data: notes about you, timers, conversation log
+data/
+*.imported
+# old files, pre-restructure code and recordings (includes personal data)
+archive/
+config.toml

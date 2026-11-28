@@ -1,0 +1,50 @@
+"""Headset helpers that don't need a microphone."""
+import queue
+
+import numpy as np
+
+from voiceloop.frontends.audio_io import get_block
+from voiceloop.frontends.headset import is_noise
+
+
+def test_get_block_skips_only_audio_before_cutoff():
+    # A follow-up that starts right after the answer must keep its first word ("What's ..."):
+    # only audio heard before the cutoff (the tail of our own voice) is dropped.
+    q = queue.Queue()
+    for t in (10.0, 10.1, 10.3, 10.4):
+        q.put((t, np.full(4, t, np.float32)))
+    assert get_block(q, not_before=10.25)[0] == np.float32(10.3)
+    assert get_block(q, not_before=10.25)[0] == np.float32(10.4)
+
+
+def test_noise_filter():
+    assert is_noise("Thank you.", 0.5)            # Whisper's favourite phantom
+    assert not is_noise("Thank you.", 1.2)        # clearly spoken
+    assert is_noise("What's the weather?", 0.1)   # too little speech
+    assert not is_noise("What's the weather?", 0.9)
+    assert is_noise("Thank you.", 0.9, phrase_min=1.0)  # stricter right after "stop"
+
+
+def test_looping_transcript_is_noise():
+    # Seen 2026-11-28: 0.42 s of sound came back as one phrase repeated 32 times.
+    loop = ", ".join(["I have a really good one"] * 32)
+    assert is_noise(loop, 0.42)
+    assert is_noise(loop, 30.0)                       # a loop is noise however long the sound
+    assert is_noise("Set a timer for ten minutes and remind me to call", 0.5)  # too many words for the sound
+    assert not is_noise("Set a timer for ten minutes and remind me to call", 2.5)
+    assert not is_noise("No, no, I said the other one.", 1.5)
+
+
+def test_followups_from_someone_else_are_ignored():
+    # Seen 2026-11-28: someone talking in another room was answered twice during the follow-up window.
+    from voiceloop.config import Settings
+    from voiceloop.frontends.headset import not_for_me
+    s = Settings()
+    me = 0.10
+    assert not_for_me("Who won the game?", 1.5, 0.09, -0.3, me, s) == ""            # you, follow-up
+    assert "too quiet" in not_for_me("Finally, he's made the hair after", 1.9, 0.02, -0.4, me, s)
+    assert "unclear" in not_for_me("Finally, he's made the hair after", 1.9, 0.08, -1.4, me, s)
+    assert "not English" in not_for_me("배zust警察", 0.74, 0.09, -0.3, me, s)
+    assert not_for_me("Café near the Musée d'Orsay?", 1.5, 0.09, -0.3, me, s) == ""  # accents are fine
+    # right after "hey jarvis" there is no level to compare with: only the noise and language checks apply
+    assert not_for_me("Who won the game?", 1.5, 0.02, -1.4, None, s) == ""
