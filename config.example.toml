@@ -1,6 +1,7 @@
 # VoiceLoop settings. Copy to config.toml (git-ignored) and uncomment what you want to change.
 # Every option is listed with its default. Environment variables override this file (see ENV in config.py).
 
+
 # --- language model ---
 # model = "qwen3.6:35b"
 # ollama_url = "http://localhost:11434"
@@ -18,6 +19,9 @@
 # memory_max = 200
 # memory_prompt_chars = 4000
 # disabled_skills = []
+# ha_url = ""    # Home Assistant MCP, e.g. "http://homeassistant.local:8123/api/mcp/assist"; "" = off
+# ha_token_file = "data/ha_token.txt"    # long-lived access token (use a non-admin HA user)
+# ha_writable = []    # the only devices voice may switch, e.g. ["Kitchen Lights"]
 
 # --- speech ---
 # whisper = "mlx-community/whisper-large-v3-turbo"

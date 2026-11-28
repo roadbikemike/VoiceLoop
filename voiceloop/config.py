@@ -26,6 +26,9 @@ class Settings:
     memory_max: int = 200
     memory_prompt_chars: int = 4000
     disabled_skills: list = field(default_factory=list)
+    ha_url: str = ""                  # Home Assistant MCP, e.g. "http://homeassistant.local:8123/api/mcp/assist"; "" = off
+    ha_token_file: str = "data/ha_token.txt"  # long-lived access token (use a non-admin HA user)
+    ha_writable: list = field(default_factory=list)  # the only devices voice may switch, e.g. ["Kitchen Lights"]
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"
     tts: str = "kokoro"               # kokoro or say
@@ -51,7 +54,7 @@ ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS":
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice",
        "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
-       "THINK_BUDGET": "think_budget_s"}
+       "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}
 
 
 def _cast(kind, value):
@@ -74,4 +77,6 @@ def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
             setattr(s, name, _cast(kinds[name], environ[env]))
     if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
         s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
+    if not os.path.isabs(s.ha_token_file):
+        s.ha_token_file = os.path.join(HERE, s.ha_token_file)
     return s

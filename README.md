@@ -1,7 +1,7 @@
 # VoiceLoop
 
 A fully local voice assistant for Apple Silicon Macs: "hey jarvis" -> Whisper (MLX) -> Ollama (qwen3.6, thinking off) -> Kokoro,
-with web search, weather, a calendar, long-term memory, timers, and reminders and alarms. Everything runs on the Mac; only searches and weather
+with web search, weather, a calendar, long-term memory, timers, reminders and alarms, and Home Assistant. Everything runs on the Mac; only searches and weather
 lookups go out.
 
 ## Setup
@@ -17,6 +17,19 @@ cp config.example.toml config.toml   # optional: every setting with its default;
 The Whisper model (~1.6 GB) downloads on first run. Wake word: [livekit-wakeword](https://github.com/livekit/livekit-wakeword)
 "hey jarvis"; voice: [Kokoro](https://github.com/thewh1teagle/kokoro-onnx); web search: Parallel's free MCP
 (the question text is sent to it; `mcp_url = ""` turns it off); weather: [Open-Meteo](https://open-meteo.com).
+
+### Home Assistant (optional)
+Reads every device you expose to voice (lights, sensors, motion) and switches only the ones you list.
+1. In Home Assistant: add the **Model Context Protocol Server** integration; create a **non-admin** user and a
+   long-lived access token for it (Profile -> Security); expose devices on Settings -> Voice assistants -> Expose.
+2. Save the token: `pbpaste > data/ha_token.txt && chmod 600 data/ha_token.txt` (data/ is git-ignored).
+3. In `config.toml`:
+   ```toml
+   ha_url = "http://homeassistant.local:8123/api/mcp/assist"   # device control only, not /api/mcp
+   ha_writable = ["Kitchen Lights"]                             # the only devices voice may switch
+   ```
+"Turn on the kitchen lights" is handled in code and answered only after Home Assistant confirms; questions
+("is the porch light on?", "temperature outside?") get the live state of every exposed device first.
 
 ## Run
 
@@ -36,7 +49,7 @@ or with environment variables (`VOICE_MODEL`, `SPEAK=0`, `TTS=say`, `HOME_CITY`,
 
 ```
 front ends (turn-taking, audio)          core (no audio)                       skills (one file each)
-  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, memory, calendar, weather, web_search
+  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, home, memory, calendar, weather, web_search
   frontends/chat.py                     llm.py (Ollama)                        |
   later: device WebSocket               db.py (SQLite)  <----------------------+
                  <-- sentences, notices (timer rings) --
@@ -117,5 +130,10 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
 - 2026-11-28: search results sorted newest first and labelled with their age (a final score was being cut off
   behind older schedule pages); dated search queries; follow-ups much quieter than the speaker, low-confidence
   or not in English are ignored (someone talking in another room).
+- 2026-11-28: Home Assistant through its MCP server. With HA's tools handed to the model (thinking off): 9/20
+  right; it said "the lights are now off" when they weren't and answered "temperature outside" from the internet.
+  So the home skill switches in code (only `ha_writable` devices, reply only after HA confirms) and hands the model
+  the live state for questions. Pre-registered 20 phrases: 19/20, then 20/20 on three runs after catching
+  "lighting on"; nothing but the allowed light was ever switched. Switch ~0.05 s; state read ~0.02 s.
 - Tested with a Bluetooth headset (16 kHz mono mic over HFP). Remote-desktop tools may forward the Mac's audio
   to the remote machine; mute audio in the remote session.

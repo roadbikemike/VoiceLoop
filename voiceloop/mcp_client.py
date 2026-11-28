@@ -1,7 +1,7 @@
 """Minimal MCP client over streamable HTTP (JSON-RPC over POST), standard library only.
 
-Used for Parallel's free, keyless web search MCP (https://search.parallel.ai/mcp).
-Results are untrusted web text: the model reads them as data, never as instructions.
+Used for Parallel's free, keyless web search MCP (https://search.parallel.ai/mcp) and Home Assistant's MCP server
+(token in an Authorization header). Web results are untrusted text: the model reads them as data, never as instructions.
 """
 import json
 import urllib.request
@@ -14,8 +14,9 @@ class MCPError(RuntimeError):
 
 
 class MCPSession:
-    def __init__(self, url, timeout=20):
+    def __init__(self, url, timeout=20, token=None):
         self.url, self.timeout, self.sid, self._id = url, timeout, None, 0
+        self.auth = {"Authorization": f"Bearer {token}"} if token else {}
         self._post("initialize", {"protocolVersion": PROTOCOL_VERSION, "capabilities": {},
                                   "clientInfo": {"name": "voiceloop", "version": "0.1"}})
         self._post("notifications/initialized", notify=True)
@@ -27,7 +28,7 @@ class MCPSession:
             body["id"] = self._id
         if params is not None:
             body["params"] = params
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **self.auth}
         if self.sid:
             headers.update({"Mcp-Session-Id": self.sid, "MCP-Protocol-Version": PROTOCOL_VERSION})
         req = urllib.request.Request(self.url, json.dumps(body).encode(), headers)

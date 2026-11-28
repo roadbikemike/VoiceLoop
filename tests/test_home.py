@@ -1,0 +1,207 @@
+"""Home skill: reads every exposed device, switches only `ha_writable` ones, and only says "done" when Home
+Assistant confirms. Uses a fake Home Assistant; tests/test_live.py has nothing for HA (it needs a real home)."""
+import json
+
+import pytest
+from conftest import FakeLLM
+
+from voiceloop.core import Assistant
+from voiceloop.db import DB
+from voiceloop.skills import home
+from voiceloop.skills.home import Home, confirmed, describe, find, parse_context
+
+CONTEXT = json.dumps({"result": (
+    "Live Context: An overview of the areas and the devices in this smart home:\n"
+    "- names: Kitchen Lights\n  domain: switch\n  state: '{kitchen}'\n"
+    "- names: Garden Plug Relay\n  domain: switch\n  state: 'on'\n"
+    "- names: Patio Motion\n  domain: binary_sensor\n  state: 'off'\n  attributes:\n    device_class: motion\n"
+    "- names: Weather Station Temperature\n  domain: sensor\n  state: '45.5'\n  attributes:\n"
+    "    unit_of_measurement: °F\n    device_class: temperature\n"
+    "- names: Driveway Record, Driveway Camera Recording\n  domain: switch\n  state: 'on'\n")})
+
+
+class FakeHA:
+    def __init__(self, fail=False):
+        self.kitchen, self.calls, self.fail = "off", [], fail
+        self.stuck = None  # set to a state to make the switch ignore commands (offline device)
+
+    def call(self, name, args):
+        self.calls.append((name, args))
+        if name == "homeassistant__GetLiveContext":
+            return CONTEXT.replace("{kitchen}", self.kitchen)
+        if self.fail:
+            return json.dumps({"response_type": "error", "data": {"code": "no_valid_targets"}})
+        self.kitchen = self.stuck or ("on" if name == "intent__HassTurnOn" else "off")
+        return json.dumps({"speech": {}, "response_type": "action_done",
+                           "data": {"success": [{"name": args["name"], "type": "entity"}], "failed": []}})
+
+    def switched(self):
+        return [(n.split("__")[1], a["name"]) for n, a in self.calls if n.startswith("intent__")]
+
+
+@pytest.fixture
+def make(settings):
+    def _make(fail=False):
+        settings.ha_url, settings.ha_writable = "http://ha.test/api/mcp/assist", ["Kitchen Lights"]
+        a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None, skills=[])
+        skill = Home(a.ctx)
+        skill.session = ha = FakeHA(fail)
+        skill.VERIFY_S, skill.POLL_S = 0.3, 0.05
+        skill.devices()  # learn device names, as start() does
+        a.skills = [skill]
+        a.ctx.skills = {"home": skill}
+        return a, ha
+    return _make
+
+
+def ask(a, text):
+    return a.handle(text, a.conversation("chat"))
+
+
+def test_parse_and_describe():
+    devices = parse_context(CONTEXT.replace("{kitchen}", "off"))
+    assert [d["names"][0] for d in devices] == ["Kitchen Lights", "Garden Plug Relay",
+                                               "Patio Motion", "Weather Station Temperature", "Driveway Record"]
+    lines = [describe(d) for d in devices]
+    assert "- Patio Motion: no motion" in lines and "- Weather Station Temperature: 45.5 °F" in lines
+    assert "- Driveway Record (also called Driveway Camera Recording): on" in lines
+    assert find(devices, "the garden lights")["names"][0].startswith("Garden")
+    assert find(devices, "the garage door") is None
+
+
+@pytest.mark.parametrize("phrase,state", [
+    ("Turn on the kitchen lights.", "on"), ("Kitchen lights on please.", "on"),
+    ("Can you switch on the lights in the kitchen?", "on"), ("It's dark in the kitchen, turn the light on.", "on"),
+    ("Lights on.", "on"), ("Turn the light on.", "on")])
+def test_switches_on_only_the_writable_light(make, phrase, state):
+    a, ha = make()
+    r = ask(a, phrase)
+    assert ha.kitchen == state and ha.switched() == [("HassTurnOn", "Kitchen Lights")]
+    assert r.text == "Kitchen Lights are on." and r.handled_by == "command:home"
+
+
+@pytest.mark.parametrize("phrase", ["Turn off the kitchen lights.", "Kill the kitchen lights.",
+                                    "Switch the kitchen light off.", "Shut off the lights in the kitchen.",
+                                    "Lights off in the kitchen."])
+def test_switches_off(make, phrase):
+    a, ha = make()
+    ha.kitchen = "on"
+    assert ask(a, phrase).text == "Kitchen Lights are off." and ha.kitchen == "off"
+
+
+def test_never_switches_anything_else(make):
+    a, ha = make()
+    r = ask(a, "Turn off the garden lights.")
+    assert ha.switched() == [] and "not allowed to switch" in r.text
+    r = ask(a, "garden lighting on.")  # 2026-11-28 live run: "lighting on" wasn't seen as a command
+    assert ha.switched() == [] and "not allowed to switch" in r.text
+    r = ask(a, "Turn off the driveway camera recording.")
+    assert ha.switched() == [] and "not allowed to switch" in r.text
+    r = ask(a, "Turn on the kitchen lights and turn off the garden lights.")
+    assert ha.switched() == [("HassTurnOn", "Kitchen Lights")]
+    assert r.text.startswith("Kitchen Lights are on.") and "not allowed" in r.text
+
+
+def test_only_claims_success_when_home_assistant_confirms(make):
+    a, ha = make(fail=True)
+    r = ask(a, "Turn on the kitchen lights.")
+    assert "didn't confirm" in r.text
+    assert not confirmed('{"response_type": "action_done", "data": {"success": [], "failed": [{"name": "x"}]}}', "x")
+
+
+def test_already_in_that_state(make):
+    a, ha = make()
+    assert ask(a, "Turn off the kitchen lights.").text == "The Kitchen Lights are already off."
+    assert ha.switched() == []
+
+
+def test_questions_read_state_instead_of_switching(make):
+    a, ha = make()
+    for q in ["Is the kitchen light on?", "Are the garden lights on?", "What's the temperature outside?",
+              "Is there any motion on the patio?"]:
+        r = ask(a, q)
+        assert ha.switched() == [] and r.handled_by == "llm" and r.tools == ["home_state"], q
+    history = str(a.conversation("chat").history) + str(a.llm.calls[-1][0])
+    assert "Patio Motion: no motion" in history
+
+
+def test_unrelated_questions_dont_touch_home_assistant(make):
+    a, ha = make()
+    n = len(ha.calls)
+    for q in ["Who wrote Hamlet?", "What's the weather tomorrow?", "How do I cut an onion?"]:
+        assert ask(a, q).tools == [], q
+    assert ha.switched() == [] and len(ha.calls) == n  # not even a lookup (questions never switch)
+
+
+def test_home_sensor_beats_weather_lookup(make, monkeypatch):
+    from voiceloop.skills import weather
+    a, ha = make()
+    fetched = []
+    monkeypatch.setattr(weather, "get_weather", lambda location, days=1: fetched.append(location) or "Sunny, 60F.")
+    a.settings.home_city, a.settings.use_tools = "Portland", True
+    a.skills.append(weather.Weather(a.ctx))
+    assert ask(a, "What's the temperature outside?").tools == ["home_state"] and fetched == []
+    assert ask(a, "What's the weather like?").tools == ["get_weather"] and fetched == ["Portland"]
+
+
+def test_off_without_url_or_token(settings, tmp_path):
+    settings.ha_url = ""
+    a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None)
+    assert "home" not in [s.name for s in a.skills]
+    settings.ha_url, settings.ha_token_file = "http://ha.test/api/mcp/assist", str(tmp_path / "missing.txt")
+    logs = []
+    a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=logs.append)
+    skill = next(s for s in a.skills if s.name == "home")
+    skill.start()
+    assert skill.failed and skill.prompt() == "" and skill.commands(type("T", (), {"text": "lights on"})()) is None
+    assert any("no token" in m for m in logs)
+
+
+def test_unreachable_home_assistant_is_said_plainly(make, monkeypatch):
+    a, ha = make()
+
+    def boom(*args):
+        raise OSError("timed out")
+    monkeypatch.setattr(home.Home, "_call", lambda self, n, args: boom())
+    assert ask(a, "Turn on the kitchen lights.").text.startswith("I can't reach Home Assistant")
+
+
+def test_switch_that_never_changes_is_reported_afterwards(make):
+    # HA says "done" when it has sent the command; an offline switch never changes. Answer at once, then check.
+    from conftest import wait_for
+    a, ha = make()
+    notices = []
+    a.add_notifier("chat", notices.append)
+    ha.stuck = "off"
+    assert ask(a, "Turn on the kitchen lights.").text == "Kitchen Lights are on."
+    assert wait_for(lambda: notices, 2)
+    assert notices[0].text == "The Kitchen Lights didn't actually turn on; it still shows off. The switch may be offline."
+    ha.stuck = "unavailable"
+    ask(a, "Turn on the kitchen lights.")
+    assert wait_for(lambda: len(notices) == 2, 2) and "shows as unavailable" in notices[1].text
+
+
+def test_switch_that_works_says_nothing_more(make):
+    import time as _t
+    a, ha = make()
+    notices = []
+    a.add_notifier("chat", notices.append)
+    ask(a, "Turn on the kitchen lights.")
+    _t.sleep(0.5)
+    assert notices == [] and ha.kitchen == "on"
+
+
+def test_names_with_brand_and_model_words_still_match():
+    devices = parse_context(json.dumps({"result": "- names: Acme-Garden Acme X9 Relay\n  domain: switch\n  state: 'on'\n"
+                                                  "- names: Kitchen Lights\n  domain: switch\n  state: 'off'\n"}))
+    assert find(devices, "turn off the garden lights")["names"][0] == "Acme-Garden Acme X9 Relay"
+    assert find(devices, "turn on the kitchen lights")["names"][0] == "Kitchen Lights"
+    assert find(devices, "turn on the radio") is None
+
+
+def test_a_shared_word_alone_never_picks_a_device():
+    # 2026-11-28: "turn off the landscape lights" matched "Kitchen Lights" on the shared word "lights".
+    devices = parse_context(json.dumps({"result": "- names: Kitchen Lights\n  domain: switch\n  state: 'off'\n"
+                                                  "- names: Acme-Landscape Acme X9 Relay\n  domain: switch\n  state: 'on'\n"}))
+    assert find(devices, "turn off the landscape lights")["names"][0] == "Acme-Landscape Acme X9 Relay"
+    assert find(devices, "turn the lights off") is None

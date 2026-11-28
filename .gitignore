@@ -10,3 +10,6 @@ data/
 # old files, pre-restructure code and recordings (includes personal data)
 archive/
 config.toml
+# secrets (anywhere in the tree)
+*token*.txt
+*.token

@@ -99,7 +99,7 @@ class Weather(Skill):
         """The model (thinking off) often answers weather from thin air instead of calling the tool, so a
         weather question with a known place fetches the forecast first and hands it over."""
         req = weather_request(turn.text, self.ctx.settings.home_city, followup=last_tool(turn) == "get_weather")
-        if not req:
+        if not req or "home_state" in turn.tools_used:  # the home's own sensors answer "temperature outside"
             return
         args = {"location": req[0], "days": req[1]}
         turn.say("Let me check.")
