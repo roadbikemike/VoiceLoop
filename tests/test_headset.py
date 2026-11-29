@@ -2,6 +2,7 @@
 import queue
 
 import numpy as np
+import pytest
 
 from voiceloop.frontends.audio_io import get_block
 from voiceloop.frontends.headset import is_noise
@@ -48,3 +49,22 @@ def test_followups_from_someone_else_are_ignored():
     assert not_for_me("Café near the Musée d'Orsay?", 1.5, 0.09, -0.3, me, s) == ""  # accents are fine
     # right after "hey jarvis" there is no level to compare with: only the noise and language checks apply
     assert not_for_me("Who won the game?", 1.5, 0.02, -1.4, None, s) == ""
+
+
+def test_no_microphone_falls_back_to_spoken_typed_chat(monkeypatch):
+    # 2026-11-29: a Mac mini with the headset off has no input device; wake.py crashed with PortAudioError.
+    import sounddevice as sd
+
+    from voiceloop.frontends import audio_io, chat, headset
+
+    def no_mic(kind=None):
+        raise sd.PortAudioError("Error querying device -1")
+    monkeypatch.setattr(sd, "query_devices", no_mic)
+    assert audio_io.has_input() is False
+    opened = []
+    monkeypatch.setattr(chat, "main", lambda speak=None: opened.append(speak))
+    monkeypatch.setattr(headset, "Headset", lambda: pytest.fail("tried to open the mic"))
+    headset.main()
+    assert opened == [headset.config.load().speak]
+    monkeypatch.setattr(sd, "query_devices", lambda kind=None: {"name": "Headset", "max_input_channels": 1})
+    assert audio_io.has_input() is True

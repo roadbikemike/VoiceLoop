@@ -21,6 +21,7 @@ class Settings:
     # skills
     use_tools: bool = True            # internet lookups
     mcp_url: str = "https://search.parallel.ai/mcp"  # free keyless web search MCP; "" = off
+    mcp_key_file: str = os.path.join(HERE, "data", "parallel_key.txt")  # optional API key: higher limits than keyless
     mcp_result_chars: int = 3500      # search text handed to the model (newest first); more = slower
     use_memory: bool = True
     memory_max: int = 200
@@ -29,6 +30,11 @@ class Settings:
     ha_url: str = ""                  # Home Assistant MCP, e.g. "http://homeassistant.local:8123/api/mcp/assist"; "" = off
     ha_token_file: str = os.path.join(HERE, "data", "ha_token.txt")  # long-lived access token (use a non-admin HA user)
     ha_writable: list = field(default_factory=list)  # the only devices voice may switch, e.g. ["Kitchen Lights"]
+    # room devices (frontends/device_ws.py: Xiaozhi speakers)
+    device_port: int = 8765           # the speakers connect here (config request and WebSocket)
+    device_host: str = "0.0.0.0"      # listen on every network; firewall it to the speakers' network
+    device_ids: list = field(default_factory=list)  # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
+    device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"
     tts: str = "kokoro"               # kokoro or say
@@ -77,6 +83,7 @@ def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
             setattr(s, name, _cast(kinds[name], environ[env]))
     if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
         s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
-    if not os.path.isabs(s.ha_token_file):
-        s.ha_token_file = os.path.join(HERE, s.ha_token_file)
+    for name in ("ha_token_file", "device_secret_file", "mcp_key_file"):
+        if not os.path.isabs(getattr(s, name)):
+            setattr(s, name, os.path.join(HERE, getattr(s, name)))
     return s

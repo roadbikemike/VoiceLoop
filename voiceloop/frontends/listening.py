@@ -1,0 +1,74 @@
+"""What every voice front end (headset, room devices) uses to decide what to answer: Whisper noise and
+hallucination filters, the "someone else is talking" check, wake-word stripping, and the speech detector."""
+import re
+
+import numpy as np
+
+THINK_RE = re.compile(r"\b(think (about|through|carefully|hard|harder|it through)|take your time|"
+                      r"think this through|reason (it|this) out)\b", re.I)
+STOP_RE = re.compile(r"\b(stop|cancel|enough|quiet|shut up|halt|pause|okay okay)\b", re.I)  # interrupts an answer
+END_RE = re.compile(r"\W*(stop|goodbye|bye|that's all|that is all|thanks,? that's all|never ?mind)\W*")
+# Whisper "hears" these in silence or noise (a known quirk); only trusted when there was real speech.
+HALLUCINATIONS = {"thank you", "thanks", "thank you very much", "thanks for watching", "thank you for watching",
+                  "you", "bye", "okay", "so", "uh", "um", "hmm", "subtitles by the amaraorg community"}
+
+
+MAX_WORDS_PER_S = 6  # fast talkers reach ~4.5; more words than this per second of speech is Whisper making it up
+
+
+def repeats(words, n=3, times=3):
+    """True if some run of n words appears `times` times in a row (Whisper's looping hallucination)."""
+    for i in range(len(words) - n * times + 1):
+        chunk = words[i:i + n]
+        if all(words[i + k * n:i + (k + 1) * n] == chunk for k in range(1, times)):
+            return True
+    return False
+
+
+def is_noise(text, voiced_s, min_voiced_s=0.3, phrase_min=0.8):
+    norm = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    words = norm.split()
+    return (voiced_s < min_voiced_s or (norm in HALLUCINATIONS and voiced_s < phrase_min)
+            or len(words) > 4 + MAX_WORDS_PER_S * voiced_s or repeats(words))
+
+
+FOREIGN_RE = re.compile(r"[^\x00-\u024f\u2000-\u206f\u20ac\u2122]")  # letters outside Latin: not English
+
+
+def not_for_me(text, voiced_s, level, conf, my_level, s, strict=False):
+    """Why this clip should be ignored, or "" to answer it. my_level is set only for follow-ups (no wake word):
+    those must be about as loud as the person who woke it, so a voice from another room is not taken as a question."""
+    if not text or is_noise(text, voiced_s, s.min_voiced_s, 1.0 if strict else 0.8):
+        return f"only {voiced_s:.2f}s of speech; probably noise"
+    if FOREIGN_RE.search(text):
+        return "not English; probably background noise"
+    if my_level is not None:
+        if level < s.followup_level * my_level:
+            return f"too quiet ({level:.3f} vs your {my_level:.3f}); probably someone else"
+        if conf < s.followup_min_confidence:
+            return f"unclear (confidence {conf:.2f}); probably background speech"
+    return ""
+
+
+# "Jarvis, what's the weather?" said in one breath: the device sends the wake word audio first.
+WAKE_RE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?jarvis\b[\s,.!?;:-]*", re.I)
+
+
+def strip_wake(text):
+    return WAKE_RE.sub("", text, count=1).strip()
+
+
+class VAD:
+    """Silero speech detector on 512-sample chunks at 16 kHz. Keeps state between chunks: one per audio stream."""
+    N, RATE = 512, 16000
+
+    def __init__(self):
+        from silero_vad import load_silero_vad
+        self.model = load_silero_vad(onnx=True)
+
+    def reset(self):
+        self.model.reset_states()
+
+    def __call__(self, chunk):
+        import torch
+        return float(self.model(torch.from_numpy(np.ascontiguousarray(chunk, np.float32)), self.RATE))

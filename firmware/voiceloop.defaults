@@ -1,0 +1,7 @@
+# Settings added to xiaozhi-esp32's own defaults for the VoiceLoop speaker (firmware/build.sh adds the
+# board, English, the "Jarvis" wake word and CONFIG_OTA_URL from local.env).
+# Echo cancellation on the speaker: it streams the mic continuously (realtime listening), even while talking.
+CONFIG_USE_AUDIO_PROCESSOR=y
+CONFIG_USE_DEVICE_AEC=y
+# Send the ~2 s of audio around "Jarvis" first: the Mac uses it so "Jarvis, what's the weather?" works in one breath.
+CONFIG_SEND_WAKE_WORD_DATA=y

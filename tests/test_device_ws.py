@@ -1,0 +1,258 @@
+"""Room-device server (Xiaozhi protocol) with a fake speaker: real Opus, real HTTP and WebSocket, fake Whisper,
+voice and model. Live end-to-end checks (real Whisper, Kokoro, Ollama) are in tools/fake_device.py."""
+import asyncio
+import json
+import time
+
+import numpy as np
+import pytest
+from aiohttp import WSMsgType
+from aiohttp.test_utils import TestClient, TestServer
+from conftest import FakeLLM
+
+from voiceloop.base import Notice
+from voiceloop.core import Assistant
+from voiceloop.db import DB
+from voiceloop.frontends import device_ws
+from voiceloop.frontends.device_ws import DeviceServer, Segmenter, echo_of, token_for
+from voiceloop.speech.opus import Encoder
+
+MAC = "aa:bb:cc:00:11:22"
+
+
+class LoudVAD:
+    """Speech = loud enough. Real Silero is checked by the live test."""
+    def __call__(self, chunk):
+        return 0.9 if float(np.sqrt(np.mean(chunk ** 2))) > 0.02 else 0.0
+
+
+class FakeSTT:
+    def __init__(self, texts):
+        self.texts, self.heard = list(texts), []
+
+    def transcribe_scored(self, audio):
+        self.heard.append(len(audio) / 16000)
+        return (self.texts.pop(0) if self.texts else ""), -0.2
+
+
+class FakeTTS:
+    def __init__(self, seconds=0.3):
+        self.seconds, self.said = seconds, []
+
+    def synthesize(self, text):
+        self.said.append(text)
+        return np.full(int(24000 * self.seconds), 0.1, np.float32), 24000
+
+
+def speech(seconds):
+    return (np.random.default_rng(1).standard_normal(int(16000 * seconds)) * 0.1).astype(np.float32)
+
+
+def silence(seconds):
+    return np.zeros(int(16000 * seconds), np.float32)
+
+
+@pytest.fixture
+def server(settings, tmp_path):
+    def _make(texts=(), replies=(), tts_s=0.3):
+        settings.device_ids = [MAC.upper()]
+        settings.device_secret_file = str(tmp_path / "secret.txt")
+        settings.silence_ms, settings.no_speech_s, settings.followup_s = 400, 1.0, 1.0
+        a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies)), log=lambda m: None, skills=[])
+        logs = []
+        srv = DeviceServer(settings, a, FakeSTT(texts), FakeTTS(tts_s), make_vad=LoudVAD, log=logs.append)
+        srv.logs = logs
+        return srv
+    return _make
+
+
+def run(srv, scenario):
+    async def main():
+        async with TestClient(TestServer(srv.app())) as client:
+            return await scenario(client)
+    return asyncio.run(main())
+
+
+def headers(srv, mac=MAC, token=None):
+    return {"Device-Id": mac, "Client-Id": "c0ffee00-0000-4000-8000-000000000000", "Protocol-Version": "1",
+            "Authorization": f"Bearer {token or token_for(srv.secret, mac)}"}
+
+
+async def connect(client, srv):
+    ws = await client.ws_connect(device_ws.WS_PATH, headers=headers(srv))
+    t = time.time()
+    await ws.send_str(json.dumps({"type": "hello", "version": 1, "transport": "websocket", "features": {"mcp": True},
+                                  "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1,
+                                                   "frame_duration": 60}}))
+    hello = json.loads((await ws.receive(timeout=2)).data)
+    hello["_took"] = time.time() - t
+    return ws, hello
+
+
+async def send_audio(ws, audio, realtime=False):
+    for frame in Encoder(16000, 60).frames(audio):
+        await ws.send_bytes(frame)
+        await asyncio.sleep(0.06 if realtime else 0)
+
+
+async def collect(ws, until_stops=1, timeout=5.0):
+    """Messages until `until_stops` tts stops (or the socket closes). Binary frames are recorded as "audio"."""
+    got, stops, end = [], 0, time.time() + timeout
+    while stops < until_stops and time.time() < end:
+        try:
+            m = await ws.receive(timeout=end - time.time())
+        except asyncio.TimeoutError:
+            break
+        if m.type == WSMsgType.BINARY:
+            got.append(("audio", time.time()))
+        elif m.type == WSMsgType.TEXT:
+            j = json.loads(m.data)
+            got.append((j, time.time()))
+            stops += j.get("type") == "tts" and j.get("state") == "stop"
+        else:
+            got.append(("closed", time.time()))
+            break
+    return got
+
+
+def kinds(got):
+    out = []
+    for m, _ in got:
+        k = m if isinstance(m, str) else f"{m['type']}:{m.get('state', m.get('text', ''))}"
+        if not (k == "audio" and out and out[-1] == "audio"):
+            out.append(k)
+    return out
+
+
+def test_config_request_points_the_speaker_here_and_nowhere_else(server):
+    srv = server()
+
+    async def scenario(client):
+        unknown = await client.post(device_ws.OTA_PATH, headers={"Device-Id": "de:ad:be:ef:00:01"}, json={})
+        known = await client.post(device_ws.OTA_PATH, headers={"Device-Id": MAC, "Client-Id": "x"}, json={})
+        return unknown.status, known.status, await known.json()
+    unknown, status, body = run(srv, scenario)
+    assert unknown == 403 and any("de:ad:be:ef:00:01" in m for m in srv.logs)  # tells you the MAC to add
+    assert status == 200 and set(body) == {"websocket", "server_time"}  # no activation, mqtt or firmware
+    assert body["websocket"]["url"].startswith("ws://127.0.0.1:") and body["websocket"]["url"].endswith("/xiaozhi/v1/")
+    assert body["websocket"]["token"] == token_for(srv.secret, MAC)
+    assert abs(body["server_time"]["timestamp"] / 1000 - time.time()) < 5
+
+
+def test_wrong_token_or_unknown_speaker_is_refused(server):
+    from aiohttp import WSServerHandshakeError
+    srv = server()
+
+    async def scenario(client):
+        codes = []
+        for h in (headers(srv, token="nope"), headers(srv, mac="de:ad:be:ef:00:01")):
+            try:
+                await client.ws_connect(device_ws.WS_PATH, headers=h)
+            except WSServerHandshakeError as e:
+                codes.append(e.status)
+        return codes
+    assert run(srv, scenario) == [401, 403]
+
+
+def test_question_in_one_breath_is_answered_in_protocol_order(server):
+    srv = server(texts=["Jarvis, what's two plus two?"], replies=["Four."])
+
+    async def scenario(client):
+        ws, hello = await connect(client, srv)
+        await ws.send_str(json.dumps({"type": "listen", "state": "detect", "text": "Jarvis"}))
+        await ws.send_str(json.dumps({"type": "listen", "state": "start", "mode": "realtime"}))
+        await send_audio(ws, np.concatenate([silence(0.3), speech(1.0), silence(0.6)]))
+        return hello, await collect(ws)
+    hello, got = run(srv, scenario)
+    assert hello["type"] == "hello" and hello["audio_params"]["sample_rate"] == 24000 and hello["_took"] < 1.0
+    assert kinds(got) == ["stt:what's two plus two?", "tts:start", "tts:sentence_start", "audio", "tts:stop"]
+    assert srv.assistant.llm.calls[0][0][-1]["content"] == "what's two plus two?"  # "Jarvis" removed
+    assert srv.tts.said == ["Four."]
+
+
+def test_wake_word_alone_waits_for_the_question(server):
+    srv = server(texts=["Jarvis.", "What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.5), silence(0.6), speech(0.8), silence(0.6)]))
+        return await collect(ws)
+    got = run(srv, scenario)
+    assert kinds(got)[:2] == ["stt:What time is it?", "tts:start"] and len(srv.assistant.llm.calls) == 1
+
+
+def test_abort_stops_the_voice_at_once(server):
+    srv = server(texts=["Tell me a long story."], replies=["Once upon a time."], tts_s=5.0)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        got = []
+        while not any(m == "audio" for m, _ in got):
+            got += await collect(ws, timeout=0.2)
+        sent = time.time()
+        await ws.send_str(json.dumps({"type": "abort", "reason": "wake_word_detected"}))
+        got += await collect(ws)
+        return got, sent
+    got, sent = run(srv, scenario)
+    stop_at = next(t for m, t in got if isinstance(m, dict) and m.get("state") == "stop")
+    assert stop_at - sent < 0.5
+    assert not [t for m, t in got if m == "audio" and t > stop_at]  # nothing after tts stop
+    assert sum(m == "audio" for m, _ in got) < 30  # 5 s of voice is 84 frames; it was cut short
+
+
+def test_own_voice_is_not_an_interruption_but_stop_is(server):
+    # The echo canceller leaves some of our voice in the mic: heard words that are mostly ours are ignored.
+    srv = server(texts=["What's the news?", "the news today is quiet", "Stop."], replies=["The news today is quiet."],
+                 tts_s=4.0)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        got = await collect(ws, timeout=0.5)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]), realtime=True)  # echo
+        await asyncio.sleep(0.3)
+        assert not any(isinstance(m, dict) and m.get("state") == "stop" for m, _ in got)
+        await send_audio(ws, np.concatenate([speech(0.6), silence(0.6)]), realtime=True)  # "Stop."
+        return got + await collect(ws, timeout=3)
+    got = run(srv, scenario)
+    assert any("our own voice" in m for m in srv.logs) and any("interrupted by 'Stop.'" in m for m in srv.logs)
+    assert kinds(got).count("tts:stop") == 1 and len(srv.assistant.llm.calls) == 1  # "stop" isn't a new question
+
+
+def test_quiet_conversation_closes_so_the_speaker_waits_for_jarvis(server):
+    srv = server(texts=["Hi."], replies=["Hello."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.6), silence(0.6)]))
+        got = await collect(ws)
+        stopped = got[-1][1]
+        rest = await collect(ws, timeout=4)
+        return stopped, rest
+    stopped, rest = run(srv, scenario)
+    assert rest and rest[-1][0] == "closed" and rest[-1][1] - stopped < srv.s.followup_s + 1.5
+
+
+def test_timer_rings_on_the_connected_speaker_else_on_the_mac(server, monkeypatch):
+    srv = server()
+    said_on_mac = []
+    monkeypatch.setattr(device_ws.subprocess, "run", lambda cmd, **k: said_on_mac.append(cmd))
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await asyncio.to_thread(srv.assistant.notify, Notice("Your 5 minute timer is done.", source="device:" + MAC))
+        return await collect(ws)
+    got = run(srv, scenario)
+    assert kinds(got) == ["tts:start", "tts:sentence_start", "audio", "tts:stop"] and said_on_mac == []
+    srv.assistant.notify(Notice("Your tea is ready.", source="device:" + MAC))  # speaker not connected now
+    assert said_on_mac == [["say", "Your tea is ready."]]
+
+
+def test_segmenter_cuts_by_audio_time_and_echo_check():
+    seg = Segmenter(LoudVAD(), silence_s=0.5)
+    burst = np.concatenate([speech(0.7), silence(0.6), speech(0.4), silence(0.6)])
+    cuts = seg.feed(burst, now=1.0)  # 2.3 s arriving at once (the wake-word audio) is still two utterances
+    assert [round(u.voiced_s, 1) for u in cuts] == [0.7, 0.4]
+    assert echo_of("the weather is sunny", ["The weather today is sunny and warm."])
+    assert not echo_of("stop that please", ["The weather today is sunny and warm."])

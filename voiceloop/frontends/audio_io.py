@@ -105,5 +105,66 @@ def reset_devices():
     sd._initialize()
 
 
+class Speaker:
+    """Makes speech for the next sentence in one thread while the current one plays in another."""
+
+    def __init__(self, tts, output):
+        self.tts, self.output = tts, output
+        self.text_q, self.audio_q = queue.Queue(), queue.Queue()
+        self.first_audio = None
+        self.cancel = threading.Event()
+        threading.Thread(target=self._synth, daemon=True).start()
+        threading.Thread(target=self._play, daemon=True).start()
+
+    def _synth(self):
+        while True:
+            text = self.text_q.get()
+            try:
+                if not self.cancel.is_set():
+                    self.audio_q.put(self.tts.synthesize(text))
+            except Exception as e:
+                print(f"\n  [voice synthesis failed: {e}]", flush=True)
+            finally:
+                self.text_q.task_done()
+
+    def _play(self):
+        while True:
+            audio, sr = self.audio_q.get()
+            try:
+                if not self.cancel.is_set():
+                    if self.first_audio is None:
+                        self.first_audio = time.time()
+                    self.output.play(audio, sr, cancel=self.cancel)
+            except Exception as e:  # never leave the main loop waiting forever
+                print(f"\n  [voice playback failed: {e}]", flush=True)
+            finally:
+                self.audio_q.task_done()
+
+    def say(self, text):
+        text = text.strip()
+        if text and not self.cancel.is_set():
+            self.text_q.put(text)
+
+    def wait(self):
+        self.text_q.join()
+        self.audio_q.join()
+
+    def busy(self):
+        return self.text_q.unfinished_tasks > 0 or self.audio_q.unfinished_tasks > 0
+
+    def stop(self):
+        """Cut the voice off now and drop everything still queued."""
+        self.cancel.set()
+        self.output.clear()  # silence now; the output stream itself stays open
+
+
+def has_input():
+    """True when macOS has a default microphone (a Mac mini has none until a headset or USB mic is connected)."""
+    try:
+        return sd.query_devices(kind="input")["max_input_channels"] > 0
+    except (sd.PortAudioError, ValueError):
+        return False
+
+
 def input_name():
     return sd.query_devices(kind="input")["name"]

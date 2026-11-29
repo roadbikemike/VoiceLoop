@@ -14,6 +14,7 @@
 # --- skills ---
 # use_tools = true    # internet lookups
 # mcp_url = "https://search.parallel.ai/mcp"    # free keyless web search MCP; "" = off
+# mcp_key_file = "data/parallel_key.txt"    # optional Parallel API key (platform.parallel.ai): higher limits
 # mcp_result_chars = 3500    # search text handed to the model (newest first); more = slower
 # use_memory = true
 # memory_max = 200
@@ -22,6 +23,12 @@
 # ha_url = ""    # Home Assistant MCP, e.g. "http://homeassistant.local:8123/api/mcp/assist"; "" = off
 # ha_token_file = "data/ha_token.txt"    # long-lived access token (use a non-admin HA user)
 # ha_writable = []    # the only devices voice may switch, e.g. ["Kitchen Lights"]
+
+# --- room devices (Xiaozhi speakers; .venv/bin/python -m voiceloop.frontends.device_ws) ---
+# device_port = 8765    # the speakers connect here (config request and WebSocket)
+# device_host = "0.0.0.0"    # listen on every network; firewall it to the speakers' network
+# device_ids = []    # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
+# device_secret_file = "data/device_secret.txt"    # made on first run; device tokens are derived from it
 
 # --- speech ---
 # whisper = "mlx-community/whisper-large-v3-turbo"

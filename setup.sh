@@ -6,6 +6,8 @@ cd "$(dirname "$0")"
 [ -d .venv ] || python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip -q
 .venv/bin/python -m pip install -r requirements.txt
+command -v brew >/dev/null && { brew list opus >/dev/null 2>&1 || brew install opus; } \
+  || echo "Room speakers need libopus: install Homebrew, then: brew install opus"
 mkdir -p models/wakeword models/kokoro
 get() { [ -s "$2" ] || curl -fL --progress-bar -o "$2" "$1"; }
 get https://github.com/livekit/livekit-wakeword/releases/latest/download/hey_jarvis.onnx models/wakeword/hey_jarvis.onnx

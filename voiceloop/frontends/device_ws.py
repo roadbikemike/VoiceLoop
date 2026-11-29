@@ -1,0 +1,493 @@
+"""Room devices: Xiaozhi speakers (ESP32-S3 running xiaozhi-esp32) talking to this Mac over WebSocket.
+
+The speaker hears "Jarvis" itself (and cancels its own echo), connects, and streams its microphone as Opus. This
+server finds where each question ends, answers with the same assistant as the headset (memory, timers, Home
+Assistant), and streams the voice back as Opus. Protocol checked against xiaozhi-esp32 main on 2026-11-29:
+docs/ota.md, docs/websocket.md, main/ota.cc, main/protocols/websocket_protocol.cc, main/application.cc.
+
+Run:  .venv/bin/python -m voiceloop.frontends.device_ws                   speakers only
+      .venv/bin/python -m voiceloop.frontends.device_ws --with-headset    speakers and the headset, one assistant
+Setup:
+  1. Firmware: set CONFIG_OTA_URL to http://<this Mac>:8765/xiaozhi/ota/ . Left at its default, the speaker asks
+     the vendor's cloud where to connect and saves the answer, so your voice would go there.
+  2. config.toml: device_ids = ["aa:bb:cc:dd:ee:ff"] (the speaker's MAC). Unknown speakers are refused and logged
+     with their MAC, so the first boot tells you what to add.
+  3. Firewall: let the speakers' network reach this Mac on device_port only; block the speakers from the internet.
+
+One conversation: "Jarvis" (on the speaker) -> question -> answer -> follow-ups without the wake word -> the
+connection closes after followup_s of quiet, and the speaker waits for "Jarvis" again. Talking over an answer
+stops it ("stop" just stops; anything else is answered instead). Timers set on a speaker ring on it while it is
+connected; otherwise they are spoken on the Mac (the speaker only connects after "Jarvis").
+"""
+import asyncio
+import functools
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from dataclasses import dataclass
+
+import numpy as np
+from aiohttp import WSMsgType, web
+
+from .. import config
+from ..core import Assistant
+from ..speech.opus import Decoder, Encoder
+from .listening import END_RE, STOP_RE, THINK_RE, VAD, not_for_me, strip_wake
+
+OTA_PATH, WS_PATH = "/xiaozhi/ota/", "/xiaozhi/v1/"
+SOURCE_PREFIX = "device:"
+UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
+LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
+BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
+HELLO_S = 10.0     # the speaker gives up if our hello takes longer
+ALARM = "/System/Library/Sounds/Glass.aiff"
+
+
+def token_for(secret, device_id):
+    """Each speaker's token, derived from one secret: nothing per device to store, and a leaked token is one MAC's."""
+    return hmac.new(secret.encode(), device_id.lower().encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def load_secret(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        secret = secrets.token_hex(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secret)
+        return secret
+
+
+def resample(audio, sr, rate):
+    if sr == rate:
+        return np.asarray(audio, np.float32)
+    n = int(len(audio) * rate / sr)
+    return np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio).astype(np.float32)
+
+
+def echo_of(text, said):
+    """True if what we heard is mostly words we were just saying: our own voice leaking past the echo canceller."""
+    heard = set(re.findall(r"[a-z']+", text.lower()))
+    if not heard:
+        return True
+    ours = set(re.findall(r"[a-z']+", " ".join(said).lower()))
+    return len(heard & ours) / len(heard) >= 0.5
+
+
+@dataclass
+class Utterance:
+    audio: np.ndarray
+    voiced_s: float
+    level: float
+    last_voice_at: float  # wall clock when the last speech arrived (for latency)
+
+
+class Segmenter:
+    """Finds where each utterance starts and ends in a continuous 16 kHz stream. Silence is counted in samples,
+    not wall time, so audio arriving in a burst (the 2 s of wake-word audio) is cut the same as live audio."""
+
+    def __init__(self, vad, silence_s=0.7, max_s=20.0, preroll_s=0.3):
+        self.vad, self.silence_n, self.max_n = vad, int(silence_s * UP_RATE), int(max_s * UP_RATE)
+        self.pre_chunks = max(1, int(preroll_s * UP_RATE) // VAD.N)
+        self.pending = np.zeros(0, np.float32)
+        self.pre, self.seg = [], None
+        self.voiced = self.quiet = 0
+        self.energy, self.last_voice_at = 0.0, 0.0
+
+    @property
+    def in_speech(self):
+        return self.seg is not None
+
+    def feed(self, pcm, now):
+        done = []
+        self.pending = np.concatenate([self.pending, pcm])
+        while len(self.pending) >= VAD.N:
+            chunk, self.pending = self.pending[:VAD.N], self.pending[VAD.N:]
+            voiced = self.vad(chunk) > 0.5
+            if self.seg is None:
+                if not voiced:
+                    self.pre = (self.pre + [chunk])[-self.pre_chunks:]
+                    continue
+                self.seg, self.pre, self.voiced, self.quiet, self.energy = self.pre + [chunk], [], 0, 0, 0.0
+            else:
+                self.seg.append(chunk)
+            if voiced:
+                self.voiced, self.quiet, self.last_voice_at = self.voiced + 1, 0, now
+                self.energy += float(np.mean(chunk ** 2))
+            else:
+                self.quiet += VAD.N
+            if self.quiet >= self.silence_n or len(self.seg) * VAD.N >= self.max_n:
+                done.append(self._cut())
+        return done
+
+    def flush(self):
+        return self._cut() if self.seg is not None else None
+
+    def _cut(self):
+        u = Utterance(np.concatenate(self.seg), self.voiced * VAD.N / UP_RATE,
+                      (self.energy / self.voiced) ** 0.5 if self.voiced else 0.0, self.last_voice_at)
+        self.seg = None
+        return u
+
+
+class DeviceServer:
+    def __init__(self, settings, assistant, stt, tts, make_vad=VAD, log=None):
+        self.s, self.assistant, self.stt, self.tts, self.make_vad = settings, assistant, stt, tts, make_vad
+        self.log = log or (lambda m: print(m, flush=True))
+        self.secret = load_secret(settings.device_secret_file)
+        self.allowed = {d.lower() for d in settings.device_ids}
+        self.sessions = {}  # device id -> DeviceSession while connected
+        self.loop = None
+        for d in self.allowed:
+            assistant.add_notifier(SOURCE_PREFIX + d, functools.partial(self.deliver, d))
+
+    def app(self):
+        app = web.Application()
+        app.router.add_route("*", OTA_PATH, self.ota)  # POST, or GET when the speaker has no body to send
+        app.router.add_get(WS_PATH, self.websocket)
+
+        async def started(_app):
+            self.loop = asyncio.get_running_loop()
+        app.on_startup.append(started)
+        return app
+
+    def known(self, request):
+        did = request.headers.get("Device-Id", "").lower()
+        if did in self.allowed:
+            return did
+        self.log(f"[device: refused {did or 'a request with no Device-Id'} from {request.remote}; "
+                 "if it's yours, add its MAC to device_ids in config.toml]")
+        return None
+
+    async def ota(self, request):
+        """The speaker's start-up config request. Only `websocket` and `server_time`: no `activation` (no pairing
+        with the vendor's site), no `mqtt` (that would select MQTT), no `firmware` (never auto-update)."""
+        did = self.known(request)
+        if not did:
+            return web.json_response({"error": "unknown device"}, status=403)
+        now = time.time()
+        east = -(time.altzone if time.localtime(now).tm_isdst > 0 else time.timezone)
+        self.log(f"[device {did}: sent its config]")
+        return web.json_response({
+            "websocket": {"url": f"ws://{request.host}{WS_PATH}", "token": token_for(self.secret, did)},
+            "server_time": {"timestamp": int(now * 1000), "timezone_offset": east // 60}})
+
+    async def websocket(self, request):
+        did = self.known(request)
+        if not did:
+            return web.Response(status=403)
+        if not hmac.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token_for(self.secret, did)}"):
+            self.log(f"[device {did}: refused, wrong token]")
+            return web.Response(status=401)
+        if request.headers.get("Protocol-Version", "1") != "1":
+            self.log(f"[device {did}: refused, binary protocol {request.headers['Protocol-Version']} (only 1)]")
+            return web.Response(status=400)
+        ws = web.WebSocketResponse(max_msg_size=1 << 20)
+        await ws.prepare(request)
+        old = self.sessions.get(did)
+        if old:
+            await old.close()
+        session = DeviceSession(self, ws, did)
+        self.sessions[did] = session
+        try:
+            await session.run()
+        finally:
+            if self.sessions.get(did) is session:
+                del self.sessions[did]
+        return ws
+
+    def deliver(self, did, notice):
+        """A timer or reminder set on this speaker (runs on the timer thread)."""
+        session = self.sessions.get(did)
+        if session and self.loop:
+            try:
+                asyncio.run_coroutine_threadsafe(session.say(notice.text), self.loop).result(timeout=120)
+                return
+            except Exception as e:
+                self.log(f"[device {did}: could not say the notice ({e})]")
+        self.log(f"[device {did} is not connected; saying it on the Mac: {notice.text}]")
+        if notice.alarm:
+            for _ in range(2):
+                subprocess.run(["afplay", ALARM])
+        subprocess.run(["say", notice.text])
+
+
+class DeviceSession:
+    """One connection: from "Jarvis" until the conversation goes quiet."""
+
+    def __init__(self, server, ws, did):
+        self.srv, self.ws, self.id, s = server, ws, did, server.s
+        self.source = SOURCE_PREFIX + did
+        self.dec, self.enc = Decoder(UP_RATE), Encoder(DOWN_RATE, FRAME_MS)
+        self.seg = Segmenter(server.make_vad(), s.silence_ms / 1000, s.max_s)
+        self.conv = server.assistant.conversation(self.source)
+        self.deadline = time.time() + HELLO_S + s.no_speech_s
+        self.process_lock, self.send_lock = asyncio.Lock(), asyncio.Lock()
+        self.answer, self.stop_ev, self.cancel = None, asyncio.Event(), threading.Event()
+        self.said, self.play_until, self.my_level, self.hello = [], 0.0, None, False
+
+    def log(self, m):
+        self.srv.log(f"  [{self.id}] {m}")
+
+    async def send_json(self, msg):
+        if not self.ws.closed:
+            async with self.send_lock:
+                await self.ws.send_str(json.dumps(msg))
+
+    async def close(self):
+        if not self.ws.closed:
+            await self.ws.close()
+
+    def answering(self):
+        return self.answer is not None and not self.answer.done()
+
+    # ----- the connection -----
+    async def run(self):
+        self.log("connected")
+        watch = asyncio.create_task(self._idle_watch())
+        try:
+            async for msg in self.ws:
+                if msg.type == WSMsgType.BINARY:
+                    if self.hello:
+                        self._audio(msg.data)
+                elif msg.type == WSMsgType.TEXT:
+                    try:
+                        await self._message(json.loads(msg.data))
+                    except ValueError:
+                        self.log(f"bad message: {msg.data[:80]!r}")
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            watch.cancel()
+            await self._stop_answer()
+            self.conv.close()
+            self.log("disconnected")
+
+    async def _message(self, m):
+        kind = m.get("type")
+        if kind == "hello":
+            self.hello = True
+            await self.send_json({"type": "hello", "transport": "websocket", "session_id": uuid.uuid4().hex,
+                                  "audio_params": {"format": "opus", "sample_rate": DOWN_RATE, "channels": 1,
+                                                   "frame_duration": FRAME_MS}})
+        elif kind == "listen":
+            state = m.get("state")
+            if state == "detect":
+                self.log(f"woke ({m.get('text', '')!r})")
+                self.srv.assistant.on_wake(self.source)
+            elif state == "start":
+                self.deadline = max(self.deadline, time.time() + self.srv.s.no_speech_s)
+            elif state == "stop":  # manual listening mode: the speaker says where the question ends
+                u = self.seg.flush()
+                if u:
+                    asyncio.create_task(self._process(u))
+        elif kind == "abort":
+            self.log(f"speaker interrupted the answer ({m.get('reason', '')})")
+            await self._stop_answer()
+
+    def _audio(self, packet):
+        try:
+            pcm = self.dec.decode(packet)
+        except ValueError as e:
+            self.log(f"bad audio frame ({e})")
+            return
+        for u in self.seg.feed(pcm, time.time()):
+            asyncio.create_task(self._process(u))
+
+    async def _idle_watch(self):
+        while not self.ws.closed:
+            await asyncio.sleep(0.2)
+            if self.seg.in_speech or self.process_lock.locked() or self.answering():
+                continue
+            if time.time() > self.deadline:
+                self.log("conversation over (quiet)")
+                await self.close()
+                return
+
+    # ----- what was said -----
+    async def _process(self, u):
+        s = self.srv.s
+        async with self.process_lock:
+            talking_over = self.answering()
+            if talking_over and u.voiced_s < BARGE_IN_S:
+                return
+            t = time.time()
+            raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
+            stt_s = time.time() - t
+            text = strip_wake(raw)
+            if talking_over and self.answering():
+                why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s) or (
+                    "our own voice" if echo_of(text, self.said) else "")
+                if why:
+                    self.log(f"(ignored while answering: {raw!r}; {why})")
+                    return
+                self.log(f"interrupted by {text!r}")
+                await self._stop_answer()
+                if STOP_RE.search(text) and len(text.split()) <= 3:
+                    self.deadline = time.time() + s.followup_s
+                    return
+            if not text:
+                if raw:
+                    self.log("heard the wake word; waiting for the question")
+                    self.deadline = time.time() + s.no_speech_s
+                return
+            why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s)
+            if why:
+                self.log(f"(ignored: {raw!r}; {why})")
+                return
+            self.my_level = u.level if self.my_level is None else max(self.my_level * 0.8, u.level)
+            if END_RE.fullmatch(text.lower()):
+                self.log("ending the conversation")
+                await self.close()
+                return
+            self.log(f"You said: {text}  ({u.voiced_s:.2f}s of speech, level {u.level:.3f}, confidence {conf:.2f})")
+            self.answer = asyncio.create_task(self._answer(text, u, stt_s))
+
+    # ----- answering -----
+    async def _answer(self, text, u, stt_s):
+        loop = asyncio.get_running_loop()
+        self.stop_ev, self.cancel, self.said = asyncio.Event(), threading.Event(), []
+        sentences, result = asyncio.Queue(), {}
+        put = functools.partial(loop.call_soon_threadsafe, sentences.put_nowait)
+
+        def work():
+            try:
+                result["r"] = self.srv.assistant.handle(text, self.conv, think=bool(THINK_RE.search(text)),
+                                                        cancel=self.cancel, on_sentence=put)
+            except Exception as e:  # Ollama down, search failed...: say so, keep the connection
+                self.log(f"error: {type(e).__name__}: {e}")
+                put("Sorry, something went wrong.")
+            finally:
+                put(None)
+
+        await self.send_json({"type": "stt", "text": text})
+        await self.send_json({"type": "tts", "state": "start"})
+        threading.Thread(target=work, daemon=True).start()
+        first = await self._stream(sentences, self.stop_ev)
+        await self.send_json({"type": "tts", "state": "stop"})
+        interrupted = self.stop_ev.is_set()
+        self.deadline = max(time.time(), self.play_until) + self.srv.s.followup_s
+        reply = result.get("r")
+        if reply:
+            to_audio = first - u.last_voice_at if first else None
+            self.log(f"[speech-to-text {stt_s:.2f}s | model first word {reply.first_word_s or 0:.2f}s | your last "
+                     f"word -> voice sent {to_audio or 0:.2f}s{' | interrupted' if interrupted else ''}]")
+            self.srv.assistant.record(reply, stt_s=stt_s, to_audio_s=to_audio,
+                                      interrupted_by="talking over" if interrupted else None)
+
+    async def say(self, text):
+        """Speak something unprompted (a timer ringing) once any answer has finished."""
+        while self.answering():
+            await asyncio.sleep(0.2)
+        q = asyncio.Queue()
+        q.put_nowait(text)
+        q.put_nowait(None)
+        stop = self.stop_ev = asyncio.Event()
+        self.answer = asyncio.current_task()
+        await self.send_json({"type": "tts", "state": "start"})
+        await self._stream(q, stop)
+        await self.send_json({"type": "tts", "state": "stop"})
+        self.deadline = max(self.deadline, self.play_until + self.srv.s.followup_s)
+
+    async def _stop_answer(self):
+        """Cut the answer off now: stop making and sending voice (the speaker drops what it has once tts stop)."""
+        if not self.answering():
+            return
+        self.cancel.set()
+        self.stop_ev.set()
+        if self.answer is not asyncio.current_task():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.answer), 2.0)
+            except (asyncio.TimeoutError, Exception):
+                pass
+
+    async def _stream(self, sentences, stop):
+        """Sentences -> voice -> Opus frames to the speaker, paced to playback. The next sentence is made while
+        this one is sent. Returns when the first frame went out (None if none did)."""
+        audio_q = asyncio.Queue()
+
+        async def make():
+            while True:
+                text = await sentences.get()
+                if text is None or stop.is_set():
+                    break
+                pcm, sr = await asyncio.to_thread(self.srv.tts.synthesize, text)
+                await audio_q.put((text, resample(pcm, sr, DOWN_RATE)))
+            await audio_q.put(None)
+
+        maker, first = asyncio.create_task(make()), None
+        try:
+            while True:
+                item = await until(audio_q.get(), stop)
+                if item is None:
+                    return first
+                text, pcm = item
+                self.said.append(text)
+                await self.send_json({"type": "tts", "state": "sentence_start", "text": text})
+                for frame in self.enc.frames(pcm):
+                    wait = self.play_until - LEAD_S - time.time()
+                    if wait > 0 and await until(asyncio.sleep(wait, True), stop) is None:
+                        return first
+                    if stop.is_set() or self.ws.closed:
+                        return first
+                    await self.ws.send_bytes(frame)
+                    first = first or time.time()
+                    self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
+        finally:
+            maker.cancel()
+
+
+async def until(aw, stop):
+    """The result of `aw`, or None as soon as `stop` is set."""
+    task, stopped = asyncio.ensure_future(aw), asyncio.ensure_future(stop.wait())
+    done, _ = await asyncio.wait({task, stopped}, return_when=asyncio.FIRST_COMPLETED)
+    if task in done:
+        stopped.cancel()
+        return task.result()
+    task.cancel()
+    return None
+
+
+def main():
+    from ..speech.stt import STT
+    from ..speech.tts import TTS
+    s = config.load()
+    with_headset = "--with-headset" in sys.argv[1:]
+    if not s.device_ids:
+        print("No speakers allowed yet. Unknown speakers that connect are logged with their MAC; add it to "
+              "device_ids in config.toml and restart.", flush=True)
+    assistant = Assistant(s, log=lambda m: print(f"  {m}", flush=True))
+    print("Loading (Whisper, voice, LLM)...", flush=True)
+    stt, tts = STT(s.whisper), TTS(s.tts, s.kokoro_voice, s.say_voice)
+    stt.warm()
+    tts.warm()
+    server = DeviceServer(s, assistant, stt, tts)
+    assistant.start()
+    if with_headset:
+        from . import audio_io
+        if audio_io.has_input():
+            from .headset import Headset
+            threading.Thread(target=Headset(s, assistant, stt, tts).run, daemon=True).start()
+        else:
+            print("No microphone found: running without the headset.", flush=True)
+    print(f"Ready for speakers on port {s.device_port} (firmware CONFIG_OTA_URL: "
+          f"http://<this Mac>:{s.device_port}{OTA_PATH}). Ctrl+C stops.", flush=True)
+    try:
+        web.run_app(server.app(), host=s.device_host, port=s.device_port, print=None, access_log=None)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

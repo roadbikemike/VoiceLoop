@@ -12,4 +12,9 @@ archive/
 config.toml
 # secrets (anywhere in the tree)
 *token*.txt
+*key*.txt
 *.token
+
+# speaker firmware: upstream checkout and this network's addresses
+firmware/xiaozhi-esp32/
+firmware/local.env

@@ -31,12 +31,29 @@ Reads every device you expose to voice (lights, sensors, motion) and switches on
 "Turn on the kitchen lights" is handled in code and answered only after Home Assistant confirms; questions
 ("is the porch light on?", "temperature outside?") get the live state of every exposed device first.
 
+### Room speakers (optional)
+For [xiaozhi-esp32](https://github.com/78/xiaozhi-esp32) speakers (tested protocol: v1, Opus, 60 ms frames). The speaker
+hears "Jarvis" and cancels its own echo; the Mac does the rest. Details and setup: `voiceloop/frontends/device_ws.py`.
+1. Firmware: set `CONFIG_OTA_URL` to `http://<this Mac>:8765/xiaozhi/ota/`. **Left at its default the speaker asks the
+   vendor's cloud where to connect and saves that answer**, so your voice would go there.
+2. Run the server once and boot the speaker: it is refused and its MAC is logged. Add it to `device_ids` in `config.toml`.
+3. Firewall: let the speakers' network reach the Mac on port 8765 only, and block the speakers from the internet.
+Timers set on a speaker ring on it while it is connected, otherwise on the Mac (it only connects after "Jarvis").
+
+**Firmware** for the ESP32-S3-Korvo-2 (`firmware/`): xiaozhi-esp32 v2.6.0, English, "Jarvis" (`wn9_jarvis_tts`),
+device-side echo cancellation, wake-word audio sent to the Mac. Needs ESP-IDF `release/v6.1` in `~/esp/esp-idf`
+(about 5.5 GB with its tools). Put the Mac's address in `firmware/local.env` (git-ignored):
+`OTA_URL=http://<Mac IP>:8765/xiaozhi/ota/`, then `firmware/build.sh` and, the first time, `ERASE=1 firmware/flash.sh`.
+On first boot the speaker opens a Wi-Fi hotspot to set up your 2.4 GHz network from a phone.
+
 ## Run
 
 | What | Command |
 |---|---|
 | Voice, headset | `.venv/bin/python wake.py` (same as `.venv/bin/python -m voiceloop.frontends.headset`) |
-| Typed chat | `.venv/bin/python -m voiceloop.frontends.chat` |
+| Room speakers (Xiaozhi) | `.venv/bin/python -m voiceloop.frontends.device_ws` (add `--with-headset` to run the headset too, one assistant) |
+| Speaker check | `.venv/bin/python tools/fake_device.py` (a fake speaker over the network: 10 questions, abort, idle close) |
+| Typed chat | `.venv/bin/python -m voiceloop.frontends.chat` (`--speak` reads answers aloud; wake.py opens it, speaking, when no mic is connected) |
 | Review notes, timers, log | `.venv/bin/python -m voiceloop.cli memory list` / `memory history` / `memory undo` / `memory forget <words>` / `timers` / `reminders` / `turns 20` |
 | Speed check | `.venv/bin/python tools/measure_first_audio.py` (10 questions: time to first speech audio) |
 | Wake-word check | `.venv/bin/python tools/diag_wakeword.py` (15 s: mic level and "hey jarvis" score each second) |
@@ -50,8 +67,9 @@ or with environment variables (`VOICE_MODEL`, `SPEAK=0`, `TTS=say`, `HOME_CITY`,
 ```
 front ends (turn-taking, audio)          core (no audio)                       skills (one file each)
   frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, memory, home, calendar, weather, web_search
-  frontends/chat.py                     llm.py (Ollama)                        |
-  later: device WebSocket               db.py (SQLite)  <----------------------+
+  frontends/chat.py                     llm.py (Ollama)
+  frontends/device_ws.py (speakers)                        |
+                                        db.py (SQLite)  <----------------------+
                  <-- sentences, notices (timer rings) --
 speech/stt.py, speech/tts.py: Whisper and Kokoro on plain audio arrays (any front end can use them)
 ```
@@ -65,10 +83,10 @@ speech/stt.py, speech/tts.py: Whisper and Kokoro on plain audio arrays (any fron
 Skills never touch audio. To say something unprompted they send a `Notice`; each front end delivers it its own way
 (headset speaks it after an alarm, chat prints it). Timers ring on the front end that set them.
 
-**Ready for a room device.** A future WebSocket front end (e.g. Xiaozhi protocol: Opus audio in, `listen`/`abort`
-messages, Opus speech out) only needs a new file in `frontends/`: it calls `stt.transcribe`, `Assistant.handle`
-(with `on_sentence` feeding `tts.synthesize` and `abort` setting `cancel`) and registers a notifier. The core, skills
-and database don't change. Several front ends can run at once and share memory.
+**Room devices.** `frontends/device_ws.py` is the proof: it only calls `stt.transcribe_scored`, `Assistant.handle`
+(with `on_sentence` feeding `tts.synthesize`, and `abort` setting `cancel`) and registers a notifier per speaker. The
+core, skills and database didn't change. Front ends can run together in one process (`--with-headset`) and share
+one assistant, so timers ring once, on the device that set them.
 
 ### Storage: `data/voiceloop.db` (SQLite)
 - `facts` + `fact_events`: notes about the user; every add/replace/forget is an event, deletes are soft,
@@ -140,5 +158,12 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
   questions wait once then skip it for 60 s, and weather still answers; a quick on-then-off no longer gives a false
   "didn't turn on"; MCP calls are shared safely between threads and only a dropped session is retried.
   Live 20 phrases: 20/20 on three runs, 18/20 on one (misses not captured); nothing but the allowed light switched.
+- 2026-11-29: no microphone (Mac mini, headset off) -> wake.py opens typed chat with spoken answers instead of
+  crashing. Phone numbers and long codes are spoken digit by digit in groups ("+1555..." was read as billions);
+  prices, years, round numbers and numbers with commas are left alone (`speech/tts.py: spoken`).
+- 2026-11-29: room-speaker server (Xiaozhi protocol v1, checked against the firmware source). Pre-registered fake-
+  speaker test (tools/fake_device.py, real Whisper/Ollama/Kokoro/Opus over the network): hello 0.71 s, abort -> tts stop
+  at once with no voice after it, protocol order and idle close PASS. FAIL: 9/10 right (macOS `say`'s "hot" was heard as
+  "hard"), and last word -> first voice median 2.23 s (2.07-2.59 s) against a 2.0 s rule. Not yet run on the real speaker.
 - Tested with a Bluetooth headset (16 kHz mono mic over HFP). Remote-desktop tools may forward the Mac's audio
   to the remote machine; mute audio in the remote session.

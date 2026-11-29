@@ -91,10 +91,18 @@ class WebSearch(Skill):
         raw = self.session.call(name, args)
         return condense(raw, self.ctx.settings.mcp_result_chars, dt.date.fromtimestamp(self.ctx.clock()))
 
+    def _key(self):
+        """Parallel API key (sent as a Bearer token), if saved; without one the keyless free tier is used."""
+        try:
+            with open(self.ctx.settings.mcp_key_file) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
     def tools(self):
         if self._tools is None and not self.failed:
             try:
-                self.session = MCPClient(self.ctx.settings.mcp_url)
+                self.session = MCPClient(self.ctx.settings.mcp_url, token=self._key())
                 self._tools = [Tool(t["name"], t.get("description", "")[:600],
                                     t.get("inputSchema", {"type": "object", "properties": {}}),
                                     lambda _n=t["name"], **a: self._call(_n, a))
