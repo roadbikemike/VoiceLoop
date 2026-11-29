@@ -49,7 +49,7 @@ or with environment variables (`VOICE_MODEL`, `SPEAK=0`, `TTS=say`, `HOME_CITY`,
 
 ```
 front ends (turn-taking, audio)          core (no audio)                       skills (one file each)
-  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, home, memory, calendar, weather, web_search
+  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, memory, home, calendar, weather, web_search
   frontends/chat.py                     llm.py (Ollama)                        |
   later: device WebSocket               db.py (SQLite)  <----------------------+
                  <-- sentences, notices (timer rings) --
@@ -135,5 +135,10 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
   So the home skill switches in code (only `ha_writable` devices, reply only after HA confirms) and hands the model
   the live state for questions. Pre-registered 20 phrases: 19/20, then 20/20 on three runs after catching
   "lighting on"; nothing but the allowed light was ever switched. Switch ~0.05 s; state read ~0.02 s.
+- 2026-11-29: code review fixes. "Remember to / don't / should I turn off the lights" no longer switch anything;
+  "temperature in <city>" goes to weather; home questions never go to web search; when Home Assistant is down,
+  questions wait once then skip it for 60 s, and weather still answers; a quick on-then-off no longer gives a false
+  "didn't turn on"; MCP calls are shared safely between threads and only a dropped session is retried.
+  Live 20 phrases: 20/20 on three runs, 18/20 on one (misses not captured); nothing but the allowed light switched.
 - Tested with a Bluetooth headset (16 kHz mono mic over HFP). Remote-desktop tools may forward the Mac's audio
   to the remote machine; mute audio in the remote session.

@@ -16,20 +16,26 @@ import threading
 import time
 
 from ..base import Notice, Skill
-from ..mcp_client import MCPSession
+from ..mcp_client import MCPClient, ToolError
+from .memory import explicit_request
+from .weather import PLACE_RE
 
 ON_RE = re.compile(r"\b(turn|switch|flip|put|power)\b[\w\s'-]*?\bon\b|\bon\s+(please|now)\b|\b(light|lights|lighting|lamp)s?\s+on\b|"
                    r"\bon\s+in the\b", re.I)
 OFF_RE = re.compile(r"\b(turn|switch|flip|shut|power)\b[\w\s'-]*?\boff\b|\b(kill|cut)\b|\boff\s+(please|now)\b|"
                     r"\b(light|lights|lighting|lamp)s?\s+off\b|\boff\s+in the\b", re.I)
-QUESTION_RE = re.compile(r"^\W*(is|are|was|were|did|does|do|what|which|how|any|has|have)\b", re.I)
+QUESTION_RE = re.compile(r"^\W*(is|are|was|were|did|does|do|what|which|how|any|has|have|should|shall|why|when|"
+                         r"who|whose|where|must|may|might|(can|could|would|will) (i|we))\b", re.I)
 ASKS_TO_ACT = re.compile(r"^\W*(can|could|would|will) you\b|\bplease\b", re.I)
+# "don't turn off the lights", "never switch on the porch light": never a command
+NEGATED = re.compile(r"\b(don'?t|do not|never|doesn'?t|does not|shouldn'?t|should not|no need to)\b", re.I)
 # words that say the question is about the house even without a device name
 HOME_WORDS = re.compile(r"\b(sensors?|motion|movement|moving|humid|humidity|temperature|"
                         r"inside|indoors|in the house|at home|devices?|switch(es)?|lights?|lamps?|porch|yard|garage|"
                         r"door|doors|window|windows|record(ing)?|camera)\b", re.I)
 FORECAST_RE = re.compile(r"\b(forecast|tomorrow|tonight|week|weekend|rain|snow|wind|storm|weather)\b", re.I)
-STOP = {"the", "a", "an", "of", "in", "on", "off", "and", "my", "to", "relay", "plug", "smart"}
+STOP = {"the", "a", "an", "of", "in", "on", "off", "and", "my", "to", "relay", "plug", "smart",
+        "back", "again", "please", "now"}  # "turn it back on" must not pick "Back Porch Motion"
 
 
 def words(text):
@@ -83,6 +89,7 @@ def confirmed(raw, name):
         return False
 
 
+LIGHT_RE = re.compile(r"\b(light|lights|lighting|lamps?)\b", re.I)
 GENERIC = {"light", "lamp", "switch", "sensor", "motion", "temperature", "humidity", "record", "door", "fan", "outlet"}
 
 
@@ -104,12 +111,15 @@ def find(devices, text):
 
 class Home(Skill):
     name = "home"
-    priority = 15  # before memory and the model; after timers and reminders
+    priority = 25  # after timers, reminders and memory ("remember to turn off the lights" is a note); before the model
     VERIFY_S, POLL_S = 3.0, 0.5  # after HA says "done", watch the real state this long before saying it failed
+    RETRY_S = 60.0  # after Home Assistant failed to answer, don't try again for this long (no 8 s wait per question)
 
     def __init__(self, ctx):
         super().__init__(ctx)
-        self.session, self.failed = None, False
+        self.client, self.failed = None, False
+        self.down_until = 0.0
+        self.pending = {}  # device -> the switch its background check is watching (a newer switch cancels it)
         self.names = set()  # words in device names, from the last successful read (no HA call per question)
         self.writable = {w.lower() for w in ctx.settings.ha_writable}
 
@@ -124,13 +134,17 @@ class Home(Skill):
             return ""
 
     def _call(self, name, args):
-        if self.session is None:
-            self.session = MCPSession(self.ctx.settings.ha_url, timeout=8, token=self._token())
+        if time.time() < self.down_until:
+            raise ConnectionError("not answering; trying again shortly")
+        if self.client is None:
+            self.client = MCPClient(self.ctx.settings.ha_url, timeout=8, token=self._token())
         try:
-            return self.session.call(name, args)
-        except Exception:  # session expired or HA restarted: reconnect once
-            self.session = MCPSession(self.ctx.settings.ha_url, timeout=8, token=self._token())
-            return self.session.call(name, args)
+            return self.client.call(name, args)
+        except ToolError:
+            raise  # Home Assistant answered: it is up
+        except Exception:
+            self.down_until = time.time() + self.RETRY_S
+            raise
 
     def start(self):
         if not self._token():
@@ -168,6 +182,10 @@ class Home(Skill):
             return None
         if QUESTION_RE.search(text) and not ASKS_TO_ACT.search(text):
             return None  # "is the kitchen light on?" is a question, not a command
+        if NEGATED.search(text) or explicit_request(text):
+            return None  # "don't turn off ...", "remember to turn off ...": not a command to switch now
+        if not (self.names & words(text) or LIGHT_RE.search(text)):
+            return None  # "put on some music", "kill a process": no device named, so don't ask Home Assistant
         try:
             devices = self.devices()
         except Exception as e:
@@ -213,15 +231,19 @@ class Home(Skill):
         self.ctx.log(f"[home: turn {word} {name}: {'done' if ok else 'FAILED'}] ({time.time() - started:.2f}s)")
         if not ok:
             return f"Home Assistant didn't confirm turning {word} the {name}."
-        threading.Thread(target=self._verify, args=(name, word, source), daemon=True).start()
+        check = object()
+        self.pending[name] = check
+        threading.Thread(target=self._verify, args=(name, word, source, check), daemon=True).start()
         return f"{name} {'are' if name.lower().endswith('s') else 'is'} {word}."
 
-    def _verify(self, name, word, source):
+    def _verify(self, name, word, source, check=None):
         """Home Assistant's "done" means it sent the command; a switch that is offline or missed it never changes.
         Watch the real state for a few seconds and speak up only if it didn't change."""
         deadline, state = time.time() + self.VERIFY_S, "?"
         while time.time() < deadline:
             time.sleep(self.POLL_S)
+            if self.pending.get(name) is not check:
+                return  # switched again since: that switch has its own check
             try:
                 state = next((d["state"] for d in self.devices() if d["names"][0] == name), "missing")
             except Exception:
@@ -229,6 +251,8 @@ class Home(Skill):
             if state == word:
                 self.ctx.log(f"[home: {name} verified {word}]")
                 return
+        if self.pending.get(name) is not check:
+            return
         self.ctx.log(f"[home: {name} still {state} after {self.VERIFY_S:.0f}s]")
         why = {"unavailable": "it shows as unavailable", "unreachable": "I lost Home Assistant"}.get(
             state, f"it still shows {state}")
@@ -243,14 +267,20 @@ class Home(Skill):
         try:
             text = "Live state of the home (just read from Home Assistant):\n" + "\n".join(
                 describe(d) for d in self.devices())
-        except Exception as e:
-            text = f"Home Assistant could not be reached: {e}"
+        except Exception as e:  # not "home_state": the weather skill still answers "temperature outside?"
+            self.ctx.log(f"[home: read FAILED ({e})] ({time.time() - started:.2f}s)")
+            turn.add_tool_result("home_unavailable", {}, f"Home Assistant could not be reached: {e}")
+            return
         self.ctx.log(f"[home: read state] ({time.time() - started:.2f}s)")
         turn.add_tool_result("home_state", {}, text)
 
     def _about_home(self, text):
         if FORECAST_RE.search(text) and not re.search(r"\bsensors?\b", text, re.I):
             return False  # weather and forecasts come from the weather skill
+        place = PLACE_RE.search(text)
+        city = self.ctx.settings.home_city.split(",")[0].strip().lower()
+        if place and re.search(r"\btemperature\b", text, re.I) and not (city and place.group(1).lower().startswith(city)):
+            return False  # "temperature in Chicago": somewhere else, so the weather skill answers
         return bool(HOME_WORDS.search(text) or self.names & words(text))
 
 

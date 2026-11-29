@@ -27,7 +27,7 @@ class Settings:
     memory_prompt_chars: int = 4000
     disabled_skills: list = field(default_factory=list)
     ha_url: str = ""                  # Home Assistant MCP, e.g. "http://homeassistant.local:8123/api/mcp/assist"; "" = off
-    ha_token_file: str = "data/ha_token.txt"  # long-lived access token (use a non-admin HA user)
+    ha_token_file: str = os.path.join(HERE, "data", "ha_token.txt")  # long-lived access token (use a non-admin HA user)
     ha_writable: list = field(default_factory=list)  # the only devices voice may switch, e.g. ["Kitchen Lights"]
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"

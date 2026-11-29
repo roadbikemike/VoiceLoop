@@ -45,7 +45,7 @@ def make(settings):
         settings.ha_url, settings.ha_writable = "http://ha.test/api/mcp/assist", ["Kitchen Lights"]
         a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None, skills=[])
         skill = Home(a.ctx)
-        skill.session = ha = FakeHA(fail)
+        skill.client = ha = FakeHA(fail)
         skill.VERIFY_S, skill.POLL_S = 0.3, 0.05
         skill.devices()  # learn device names, as start() does
         a.skills = [skill]
@@ -205,3 +205,91 @@ def test_a_shared_word_alone_never_picks_a_device():
                                                   "- names: Acme-Landscape Acme X9 Relay\n  domain: switch\n  state: 'on'\n"}))
     assert find(devices, "turn off the landscape lights")["names"][0] == "Acme-Landscape Acme X9 Relay"
     assert find(devices, "turn the lights off") is None
+
+
+# ----- 2026-11-29 code review: each test reproduces one finding -----
+def test_memory_notes_and_negations_never_switch(make):
+    from voiceloop.skills.memory import Memory
+    a, ha = make()
+    ha.kitchen = "on"
+    assert Home.priority > Memory.priority  # "remember to turn off the lights" reaches memory first
+    for phrase in ["Remember to turn off the kitchen lights.", "Don't forget to turn off the kitchen lights.",
+                   "Don't turn off the kitchen lights.", "Never switch off the kitchen lights.",
+                   "Should I turn off the kitchen lights?", "Why are the garden lights on?",
+                   "When did the kitchen lights turn on?", "Can I turn off the kitchen lights?"]:
+        assert a.ctx.skills["home"].commands(type("T", (), {"text": phrase, "source": "chat", "tools_used": []})()) \
+            is None, phrase
+    assert ha.switched() == []
+    assert ask(a, "Can you turn off the kitchen lights?").text == "Kitchen Lights are off."  # still a command
+
+
+def test_on_off_words_without_a_device_dont_ask_home_assistant(make):
+    a, ha = make()
+    n = len(ha.calls)
+    for phrase in ["Tell me how to kill a process.", "Put on some music.", "Cut the onion in half."]:
+        assert ask(a, phrase).handled_by == "llm", phrase
+    assert len(ha.calls) == n
+
+
+def test_temperature_somewhere_else_goes_to_weather(make, monkeypatch):
+    from voiceloop.skills import weather
+    a, ha = make()
+    fetched = []
+    monkeypatch.setattr(weather, "get_weather", lambda location, days=1: fetched.append(location) or "Sunny, 60F.")
+    a.settings.home_city, a.settings.use_tools = "Portland, Oregon", True
+    a.skills.append(weather.Weather(a.ctx))
+    assert ask(a, "What's the temperature in Chicago?").tools == ["get_weather"] and fetched == ["Chicago"]
+    assert ask(a, "What's the temperature in Portland?").tools == ["home_state"]
+
+
+def test_home_questions_are_never_sent_to_web_search(make, monkeypatch):
+    from voiceloop.skills.web_search import WebSearch
+    a, ha = make()
+    looked = []
+    from voiceloop.base import Tool
+    monkeypatch.setattr(WebSearch, "tools", lambda self: [Tool("web_search", "", {}, lambda **a: "")])
+    monkeypatch.setattr(WebSearch, "_call", lambda self, name, args: looked.append(args) or "")
+    a.settings.use_tools = True
+    a.skills.append(WebSearch(a.ctx))
+    assert ask(a, "Is the patio motion on right now?").tools == ["home_state"] and looked == []
+
+
+def test_home_assistant_down_still_gets_weather_and_backs_off(make, monkeypatch):
+    from voiceloop.skills import weather
+    a, ha = make()
+    skill = a.ctx.skills["home"]
+    tries = []
+
+    def down(name, args):
+        tries.append(name)
+        raise OSError("timed out")
+    monkeypatch.setattr(ha, "call", down)
+    monkeypatch.setattr(weather, "get_weather", lambda location, days=1: "Sunny, 60F.")
+    a.settings.home_city, a.settings.use_tools = "Portland", True
+    a.skills.append(weather.Weather(a.ctx))
+    assert ask(a, "What's the temperature outside?").tools == ["home_unavailable", "get_weather"]
+    assert ask(a, "Is the garage window open?").tools == ["home_unavailable"]
+    assert ask(a, "Turn on the kitchen lights.").text.startswith("I can't reach Home Assistant")
+    assert len(tries) == 1  # one wait, then no more until RETRY_S has passed
+    skill.down_until = 0
+    ask(a, "Is the garage window open?")
+    assert len(tries) == 2
+
+
+def test_switching_again_cancels_the_earlier_check(make):
+    import time as _t
+    a, ha = make()
+    notices = []
+    a.add_notifier("chat", notices.append)
+    ask(a, "Turn on the kitchen lights.")
+    ask(a, "Turn off the kitchen lights.")
+    _t.sleep(0.5)
+    assert notices == [] and ha.kitchen == "off"
+
+
+def test_back_on_doesnt_pick_a_device_named_back():
+    # 2026-11-29 live run: "turn the landscape lights back on" picked a "Back ... Motion" sensor.
+    devices = parse_context(json.dumps({"result": "- names: Back Porch Motion\n  domain: binary_sensor\n  state: 'off'\n"
+                                                  "- names: Acme-Landscape Acme X9 Relay\n  domain: switch\n  state: 'on'\n"}))
+    assert find(devices, "turn the landscape lights back on")["names"][0] == "Acme-Landscape Acme X9 Relay"
+    assert find(devices, "any motion on the back porch")["names"][0] == "Back Porch Motion"

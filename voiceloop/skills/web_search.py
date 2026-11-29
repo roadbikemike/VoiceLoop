@@ -8,7 +8,7 @@ import re
 import time
 
 from ..base import Skill, Tool
-from ..mcp_client import MCPSession
+from ..mcp_client import MCPClient
 
 CURRENT_RE = re.compile(r"\b(latest|newest|recent(ly)?|current(ly)?|today|tonight|yesterday|this (week|weekend|"
                         r"month|year|season)|last (night|game|match|race|week)|news|headlines?|score|scores|won|win|"
@@ -88,17 +88,13 @@ class WebSearch(Skill):
         self.tools()  # connect at start-up rather than on the first question
 
     def _call(self, name, args):
-        try:
-            raw = self.session.call(name, args)
-        except Exception:  # the session may have expired: reconnect once
-            self.session = MCPSession(self.ctx.settings.mcp_url)
-            raw = self.session.call(name, args)
+        raw = self.session.call(name, args)
         return condense(raw, self.ctx.settings.mcp_result_chars, dt.date.fromtimestamp(self.ctx.clock()))
 
     def tools(self):
         if self._tools is None and not self.failed:
             try:
-                self.session = MCPSession(self.ctx.settings.mcp_url)
+                self.session = MCPClient(self.ctx.settings.mcp_url)
                 self._tools = [Tool(t["name"], t.get("description", "")[:600],
                                     t.get("inputSchema", {"type": "object", "properties": {}}),
                                     lambda _n=t["name"], **a: self._call(_n, a))
@@ -114,7 +110,8 @@ class WebSearch(Skill):
 
     def before_llm(self, turn):
         if (turn.think or not CURRENT_RE.search(turn.text) or WEATHER_RE.search(turn.text)
-                or "get_weather" in turn.tools_used):  # weather already fetched it
+                or "get_weather" in turn.tools_used  # weather already fetched it
+                or "home_state" in turn.tools_used):  # the home's own state answers it; never send it out
             return
         if not any(t.name == "web_search" for t in self.tools()):
             return

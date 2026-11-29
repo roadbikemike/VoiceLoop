@@ -70,5 +70,5 @@ def test_example_config_lists_every_setting_and_loads(tmp_path):
     uncommented = re.sub(r"^# (\w+ = )", r"\1", text, flags=re.M)
     (tmp_path / "c.toml").write_text(uncommented)
     s = config.load(str(tmp_path / "c.toml"), environ={})
-    assert s == dataclasses.replace(config.Settings(), db_path=s.db_path, ha_token_file=s.ha_token_file)
+    assert s == dataclasses.replace(config.Settings(), db_path=s.db_path)
     assert s.db_path == f"{HERE}/data/voiceloop.db"
