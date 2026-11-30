@@ -6,6 +6,8 @@ A skill is one file in voiceloop/skills/ that defines `SKILL = <its class>`. Eve
     tools()               -> [Tool]      functions the language model may call
     prompt()              -> str         a section added to the system prompt
     before_llm(turn)                     runs before the model, e.g. search first for "latest ..." questions
+    check(turn, sentence) -> str | None  each sentence the model writes, before it is spoken: return a
+                                         correction to say instead (the rest of that answer is dropped)
     after_turn(turn, reply)              runs in the background after the reply, e.g. learn facts
     start()                              start background work, e.g. the timer clock
     on_wake(source)                      the user said the wake word on `source` (e.g. silence a timer)
@@ -30,10 +32,16 @@ class Tool:
     description: str
     parameters: dict
     fn: Callable[..., Any]
+    filler: bool = True     # say "Let me check." while it runs (not for instant ones like the radio)
 
     def spec(self):
         return {"type": "function", "function": {"name": self.name, "description": self.description,
                                                  "parameters": self.parameters}}
+
+
+class Said(str):
+    """A tool result that is the reply, said as is: the model says nothing more that turn. For tools that act
+    (the radio): what was done is reported by the code that did it, never re-worded by the model."""
 
 
 @dataclass
@@ -45,6 +53,7 @@ class Context:
     log: Callable[[str], None]
     notify: Callable[[Notice], None]
     skills: dict = field(default_factory=dict)  # name -> skill, filled in by the Assistant
+    player: Callable[[str], Any] = lambda source: None  # source -> that front end's music player, or None
 
 
 class Skill:
@@ -68,6 +77,9 @@ class Skill:
 
     def before_llm(self, turn):
         pass
+
+    def check(self, turn, sentence):
+        return None
 
     def after_turn(self, turn, reply):
         pass

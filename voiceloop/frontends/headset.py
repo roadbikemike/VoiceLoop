@@ -23,6 +23,8 @@ from ..speech.tts import TTS
 from . import audio_io
 from .audio_io import BLOCK, RATE, MicError, Output, Speaker, drain, get_block
 from .listening import END_RE, STOP_RE, THINK_RE, is_noise, not_for_me, repeats  # noqa: F401 (tests import them here)
+from ..skills.radio import BARE_STOP
+from .player import RadioPlayer
 
 SOURCE = "headset"
 VAD_N = 512
@@ -40,6 +42,8 @@ class Headset:
         self.output = Output()
         self.answering = threading.Event()  # set while an answer plays, so a timer waits its turn
         self.assistant.add_notifier(SOURCE, self.deliver)
+        self.player = RadioPlayer(self.s.music_output, log=lambda m: print(f"\n  {m}", flush=True))
+        self.assistant.add_player(SOURCE, self.player)
 
     # ----- notices (timers) -----
     def deliver(self, notice):
@@ -168,6 +172,7 @@ class Headset:
                 if score >= s.wake_threshold:
                     break
             self.assistant.on_wake(SOURCE)
+            self.player.duck(True)  # music down while we talk
             subprocess.Popen(["afplay", CHIME])
             print(f"  Woke (score {score:.2f}). Ask your question.", flush=True)
             conv = self.assistant.conversation(SOURCE)  # lasts until you go quiet or say goodbye
@@ -175,6 +180,7 @@ class Headset:
                 self.conversation_loop(q, conv, score)
             finally:
                 conv.close()
+                self.player.duck(False)
 
     def conversation_loop(self, q, conv, score):
         s = self.s
@@ -202,6 +208,11 @@ class Headset:
                     continue
                 my_level = level if my_level is None else max(my_level * 0.8, level)  # follows your voice
                 print(f"  You said: {text}  ({voiced_s:.2f}s of speech, level {level:.3f}, confidence {conf:.2f})")
+                if self.player.playing and BARE_STOP.fullmatch(text.lower().strip(" .!,")):
+                    self.player.stop()  # "Jarvis... stop." while music plays: the music, not just the conversation
+                    print("  Music off. Ending the conversation.")
+                    subprocess.Popen(["afplay", END_CHIME])
+                    return
                 if END_RE.fullmatch(text.lower()):
                     print("  Ending the conversation.")
                     subprocess.Popen(["afplay", END_CHIME])
@@ -252,6 +263,12 @@ class Headset:
                       f"word -> first word {total or 0:.2f}s, -> voice starts {to_audio or 0:.2f}s "
                       f"(incl. {s.silence_ms} ms wait)]")
                 self.assistant.record(reply, wake_score=score, stt_s=stt, to_audio_s=to_audio, interrupted_by=by)
+                radio = reply.handled_by == "command:radio" or any(t.startswith("radio_") for t in reply.tools)
+                if radio and self.player.playing:
+                    # Music just started: end the conversation so it comes back up to full volume at once (it
+                    # stayed ducked through the follow-up window), and Whisper stops hearing "Thank you." in it.
+                    print("  Music on. Going back to listening.")
+                    return
             # Skip only what the mic heard until our voice has finished: Bluetooth plays ~0.2 s behind. A blind
             # 0.6 s wait + drain used to cut the first word of quick follow-ups ("What's the weather" -> "the
             # weather"). After "stop", skip longer: the cut-off voice and your "stop" made phantom "Thank you"s.

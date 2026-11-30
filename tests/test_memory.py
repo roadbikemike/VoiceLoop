@@ -74,7 +74,7 @@ def test_prompt_grouped_and_capped(mem, ctx):
     mem.add("Sam's wife is Robin", "family")
     mem.add("Sam lives in Portland", "you")
     p = mem.prompt()
-    assert "Family and people:" in p and "About the user:" in p and "never say you have saved" in p
+    assert "Family and people:" in p and "About the user:" in p
     ctx.settings.memory_prompt_chars = 50
     assert len(mem.prompt()) < 400
 

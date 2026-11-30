@@ -10,6 +10,7 @@
 # max_turns = 10    # back-and-forths kept in one conversation
 # holiday_country = "US"    # calendar skill: country code for holidays
 # home_city = ""    # e.g. "Portland, Oregon" for "what's the weather?"
+# music_output = "" # radio: part of an output device's name ("" = the Mac's built-in speakers)
 
 # --- skills ---
 # use_tools = true    # internet lookups

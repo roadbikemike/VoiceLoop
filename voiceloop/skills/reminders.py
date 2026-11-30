@@ -146,10 +146,6 @@ class Reminders(Skill):
         self.ringer = Ringer(ctx)
         self.pending = {}  # conversation id -> text still waiting for a time
 
-    def prompt(self):
-        return ("Reminders, alarms and timers are set by the system when the user asks; if they ask whether you "
-                "can, say yes and tell them how, e.g. 'remind me at 3 to call the vet'.")
-
     def now(self):
         return dt.datetime.fromtimestamp(self.ctx.clock())
 

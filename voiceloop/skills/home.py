@@ -34,8 +34,25 @@ HOME_WORDS = re.compile(r"\b(sensors?|motion|movement|moving|humid|humidity|temp
                         r"inside|indoors|in the house|at home|devices?|switch(es)?|lights?|lamps?|porch|yard|garage|"
                         r"door|doors|window|windows|record(ing)?|camera)\b", re.I)
 FORECAST_RE = re.compile(r"\b(forecast|tomorrow|tonight|week|weekend|rain|snow|wind|storm|weather)\b", re.I)
+# "turn them back on" right after switching the kitchen lights means the kitchen lights
+PRONOUN_RE = re.compile(r"\b(it|them|they|those|these|that)\b", re.I)
+MUSIC_RE = re.compile(r"\b(music|volume|radio|station|song|songs)\b", re.I)  # sentences the radio skill checks
+# The model has no switching tools, so a sentence saying something was switched is never true when the code
+# didn't switch it (2026-11-30: "Turn them back on." -> "Kitchen lights are now on.", nothing was switched).
+CLAIM_RE = re.compile(
+    r"\b(i|i've|i have|i'll|i will|i've gone ahead and|i went ahead and)\s+(just\s+|now\s+)?"
+    r"(turned|switched|flipped|shut|powered|turn|switch|flip|power|dimmed|dim)\b|"
+    r"\b(is|are)\s+now\s+(on|off)\b|\bnow\s+(on|off)\s*([.!,]|$)|"
+    r"\b(have|has)\s+(now\s+)?been\s+(turned|switched|shut|powered)\b", re.I)
+# after a request to switch, even a plain "the kitchen lights are on" is a claim to have done it
+STATE_CLAIM_RE = re.compile(r"\b(is|are)\s+(now\s+)?(on|off)\b|\b(turned|switched)\s+(on|off)\b", re.I)
 STOP = {"the", "a", "an", "of", "in", "on", "off", "and", "my", "to", "relay", "plug", "smart",
         "back", "again", "please", "now"}  # "turn it back on" must not pick "Back Porch Motion"
+
+
+# words in "can you turn the light on" that name nothing (words() already drops STOP and a final "s")
+PLAIN_WORDS = {"turn", "switch", "flip", "put", "power", "shut", "kill", "cut", "light", "lamp", "lighting", "can",
+               "could", "would", "will", "you", "u", "it", "i", "hey", "jarvi", "ok", "okay"}
 
 
 def words(text):
@@ -122,6 +139,7 @@ class Home(Skill):
         self.pending = {}  # device -> the switch its background check is watching (a newer switch cancels it)
         self.names = set()  # words in device names, from the last successful read (no HA call per question)
         self.writable = {w.lower() for w in ctx.settings.ha_writable}
+        self.last = {}  # conversation id -> (device switched, how many requests the conversation had then)
 
     def enabled(self):
         return bool(self.ctx.settings.ha_url)
@@ -169,7 +187,8 @@ class Home(Skill):
         can = ", ".join(self.ctx.settings.ha_writable) or "nothing"
         return ("Smart home: when the user asks about the home you are given the live state of its devices; answer "
                 "from it (it is current, prefer it over the internet for temperatures and humidity). Switching is done "
-                f"by a separate command, never by you, and only for: {can}. Never say you switched something; if "
+                f"by a separate command, never by you, and only on or off (no dimming or brightness) for: {can}. "
+                "Never say you switched something; if "
                 "asked to switch anything else, say you can only read it.")
 
     # ----- switching -----
@@ -184,7 +203,8 @@ class Home(Skill):
             return None  # "is the kitchen light on?" is a question, not a command
         if NEGATED.search(text) or explicit_request(text):
             return None  # "don't turn off ...", "remember to turn off ...": not a command to switch now
-        if not (self.names & words(text) or LIGHT_RE.search(text)):
+        follow = self._follow_up(turn)
+        if not (self.names & words(text) or LIGHT_RE.search(text) or follow):
             return None  # "put on some music", "kill a process": no device named, so don't ask Home Assistant
         try:
             devices = self.devices()
@@ -198,18 +218,42 @@ class Home(Skill):
                 if on == off:
                     continue
             d = find(devices, part) or self._only_writable(devices, part)
+            if d is None and follow and PRONOUN_RE.search(part):
+                d = next((x for x in devices if x["names"][0] == follow), None)
             if d is None or d["names"][0] in done:
                 continue
             done.add(d["names"][0])
             answers.append(self._switch(d, on, turn.source))
+            self.last[turn.conversation.id] = (d["names"][0], len(turn.conversation.user_texts()))
         if not answers:
             return None  # no device named: let the model answer (it can't switch anything)
         turn.tools_used.append("home")
         return " ".join(answers)
 
+    def _follow_up(self, turn):
+        """The device 'it'/'them' means: the one switched by the request just before this one, in this
+        conversation. Anything older is too ambiguous; then the model answers and check() keeps it honest."""
+        if not PRONOUN_RE.search(turn.text):
+            return None
+        name, at = self.last.get(turn.conversation.id, (None, -1))
+        return name if at == len(turn.conversation.user_texts()) - 1 else None
+
+    def check(self, turn, sentence):
+        """A sentence from the model saying something was switched, when the code switched nothing: replaced."""
+        if self.failed or "home" in turn.tools_used:
+            return None
+        if MUSIC_RE.search(sentence):  # "I've turned up the volume": the radio skill checks music claims (trap 2026-11-30)
+            return None
+        asked = (ON_RE.search(turn.text) or OFF_RE.search(turn.text)) and not QUESTION_RE.search(turn.text)
+        if not (CLAIM_RE.search(sentence) or (asked and STATE_CLAIM_RE.search(sentence))):
+            return None
+        example = self.ctx.settings.ha_writable[0] if self.ctx.settings.ha_writable else "kitchen lights"
+        return f"Sorry, I didn't switch anything. Name the device, like: turn on the {example}."
+
     def _only_writable(self, devices, part):
-        """'turn the light on' with no room: fine when exactly one switchable light exists."""
-        if not re.search(r"\b(light|lights|lamp)\b", part, re.I):
+        """'turn the light on' with no room: fine when exactly one switchable light exists. Not when another word
+        names something ('turn on the bedroom lamp' must not switch the kitchen lights)."""
+        if not re.search(r"\b(light|lights|lamp)\b", part, re.I) or words(part) - PLAIN_WORDS:
             return None
         mine = [d for d in devices if any(n.lower() in self.writable for n in d["names"])
                 and any(re.search(r"\b(light|lights|lamp)\b", n, re.I) for n in d["names"])]

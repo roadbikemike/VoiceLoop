@@ -66,13 +66,21 @@ or with environment variables (`VOICE_MODEL`, `SPEAK=0`, `TTS=say`, `HOME_CITY`,
 
 ```
 front ends (turn-taking, audio)          core (no audio)                       skills (one file each)
-  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, memory, home, calendar, weather, web_search
+  frontends/headset.py  -- text -->  core.Assistant.handle()  -- hooks -->  timers, reminders, radio, memory, home, calendar, weather, web_search
   frontends/chat.py                     llm.py (Ollama)
   frontends/device_ws.py (speakers)                        |
                                         db.py (SQLite)  <----------------------+
                  <-- sentences, notices (timer rings) --
 speech/stt.py, speech/tts.py: Whisper and Kokoro on plain audio arrays (any front end can use them)
+speech/spoken.py: how every answer is said (numbers, dates, units, symbols); one ordered RULES list, one test each
+instructions.md: how the model should behave (plain text, the start of every system prompt); edit it, then run
+                 tools/trap_test.py
 ```
+
+**Text or code?** Measured 2026-11-30 (trap test): behaviour ("say yes, it was saved", "don't offer a birthday
+reminder", "keep a right answer") is fixed by `instructions.md`. Maths isn't: next birthday and ages failed with
+text only and pass when code works them out and puts the answer in the prompt (calendar skill). Actions, the house
+and anything stored stay in code; text instructions only shape the wording.
 
 `Assistant.handle(text, conversation, on_sentence, on_text, cancel)` runs, in order:
 1. **Skill commands**: handled in code, so the model can't skip them (timers, "remember/forget").
@@ -161,6 +169,56 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
 - 2026-11-29: no microphone (Mac mini, headset off) -> wake.py opens typed chat with spoken answers instead of
   crashing. Phone numbers and long codes are spoken digit by digit in groups ("+1555..." was read as billions);
   prices, years, round numbers and numbers with commas are left alone (`speech/tts.py: spoken`).
+- 2026-11-30: all speech rules moved to `speech/spoken.py` (one ordered list). Added: "48°F" -> degrees Fahrenheit,
+  scores and ranges ("45-0" was "dash"), prices, clock times, dates, fractions, month abbreviations, units (mph,
+  km, oz...), vs./e.g./#1. Checked against Kokoro's own phonemes. The sentence splitter no longer cuts after
+  "Nov.", "Dr.", "e.g." or "7 a.m. tomorrow".
+- 2026-11-30: honesty. Live: "Turn them back on." -> "Kitchen lights are now on." from the model; nothing switched.
+  Now: "it/them" right after a switch means that device; a new `check` hook lets a skill replace a sentence before
+  it is spoken, and the home skill replaces any claim of a switch the code didn't make. "Turn on the bedroom lamp"
+  no longer switches the only switchable light. Web search failures are said plainly, search is withdrawn for
+  5 minutes and retried (it used to stay off until restart). Pre-registered trap test (tools/trap_test.py, real
+  model, fake Home Assistant and search, 13 cases x 3): 39/39 PASS on the first run. Read by hand, it still
+  made things up the rules don't catch (see the next trap cases).
+- 2026-11-30: `instructions.md` (the model's behaviour as plain text; replaces the prompt strings in core, memory
+  and reminders). Live: "whose birthday is next?" skipped a March birthday, then insisted March had passed.
+  Pre-registered cases D1-D6 (next birthday, age, "did you save that?", no reminder offer, pushback right/wrong),
+  3 runs each. Baseline 8/18. Text only: behaviour cases 9/9, date cases 2/9 (D1 1/3, D2 1/3, D6 0/3). Calendar
+  skill now lists dates found in the notes, soonest first, with days away and ages: D1, D2 3/3. A short think
+  budget on pushback didn't help (3/6), so it isn't used. Ablation: home claim check off 27/27, auto-search off
+  12/12; both kept as backstops (3 runs can't show a rare slip, and the live bugs were real).
+  Full run 54/57, FAIL. Open: D6 (it skipped a date, user points it out: it still defends the wrong answer, 1/3);
+  S4 (search finds nothing relevant: invents a score ~1 in 9 even with a "never fill in from memory" line).
+- 2026-11-30: radio skill (`skills/radio.py`): "play 80s music", "put on some Christmas music", "something else",
+  "what's playing?", "stop the music", "turn it up". Stations from Radio Browser (free, open, no key; only the
+  search words leave the Mac), played by `frontends/player.py` (PyAV) on the Mac's built-in speakers (a Bluetooth
+  headset with its mic open plays music at phone quality; `MUSIC_OUTPUT` picks another device). Music drops to 15%
+  while you talk. A dead station is skipped for the next. Handled in code; a model claim that music is playing is
+  replaced. Room speakers: no player yet, they say so. Pre-registered: 43 unit tests; trap R1-R5 15/15. Real
+  directory, silent full-path check: 7/7 requests played (0.9-3.6 s to audio). Full trap run 68/72, FAIL: D6 (open)
+  and D4 1/3 ("Thanks for the reminder about <name>'s birthday": no offer, but the rule bans the word; kept).
+  Not yet tested by hand: wake word over music on the headset.
+- 2026-11-30: the model works the radio too. Live, "Turn it out." (misheard "turn it up") and "up." reached a
+  model with no radio controls and no idea music played. Now: clear phrases still go straight to code; the model
+  gets `radio_play` / `radio_control` and is told what is playing. Core: a sentence a check flags is held until
+  that answer's tools have run (it said "Playing Dance FM." and then called the tool), and a claim with no tool
+  call gets one retry ("you called no tool; call it now or say you can't"). Moods map to genres in code
+  (upbeat -> pop, relaxing -> chillout). Pre-registered R6-R13: baseline 11/24; final radio run 37/39 (R6 "turn
+  it out" 2/3: once it said it changed nothing; R11 2/3: a true "no music playing" trips the rule's own pattern,
+  kept). Last full run 90/96 (D6 open; R10 0/3 then, before the mood table; 3/3 after).
+- 2026-11-30: live, typed "play greatful dead": no station matched the misspelling, the model called no tool and
+  said "Playing Australian Digital Radio Network - Grateful Dead (MP3)." (made up; silence). The music claim check
+  now counts any "playing ..." when nothing was started, so the retry makes the model call radio_play with the
+  spelling fixed. The not-found tool message forbids swapping in another kind of music without asking (it once
+  played pop for "something by Queen"). New trap R14 (the misspelling): 8/9 over three runs; the miss was a true
+  "nothing is playing" that trips the rule's own pattern (kept). R2, R4: 6/6. R6 ("turn it out") varies run to
+  run (3/3, 2/3, 0/3): it reads it as "off" or "down" as often as "up"; left open.
+- 2026-11-30: radio replies come from the code, not the model. Live: "I'm playing Grateful Dead Radio -" (cut at
+  the dash) and then "Grateful Dead Radio" didn't match the full station name, so a true reply became "Sorry, that
+  didn't work" after a 7 s retry. Now a tool can return `base.Said(text)`: that text is the reply as is, the
+  model's own words that turn are dropped, and it isn't asked to word it. The name-matching check is gone. Full
+  trap run 95/99: D6 open; R6 2/3 ("I will stop the radio now", no tool: a promise the check doesn't catch);
+  R7 2/3 (no tool even after the retry; the check said so honestly).
 - 2026-11-29: room-speaker server (Xiaozhi protocol v1, checked against the firmware source). Pre-registered fake-
   speaker test (tools/fake_device.py, real Whisper/Ollama/Kokoro/Opus over the network): hello 0.71 s, abort -> tts stop
   at once with no voice after it, protocol order and idle close PASS. FAIL: 9/10 right (macOS `say`'s "hot" was heard as

@@ -48,6 +48,11 @@ class FakeLLM:
     def stream(self, messages, tools=(), think=False):
         self.calls.append((messages, [t["function"]["name"] for t in tools], think))
         r = self.replies.pop(0) if self.replies else "Okay."
+        if isinstance(r, tuple):  # (text, tool calls) in one answer: the model talks, then calls a tool
+            for word in r[0].split(" "):
+                yield "text", word + " "
+            yield "tool_calls", [{"function": {"name": n, "arguments": a}} for n, a in r[1]]
+            return
         if isinstance(r, list):
             yield "tool_calls", [{"function": {"name": n, "arguments": a}} for n, a in r]
             return

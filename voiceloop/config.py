@@ -18,6 +18,7 @@ class Settings:
     max_turns: int = 10               # back-and-forths kept in one conversation
     holiday_country: str = "US"       # calendar skill: country code for holidays
     home_city: str = ""               # e.g. "Portland, Oregon" for "what's the weather?"
+    music_output: str = ""            # radio: part of an output device's name ("" = the Mac's built-in speakers)
     # skills
     use_tools: bool = True            # internet lookups
     mcp_url: str = "https://search.parallel.ai/mcp"  # free keyless web search MCP; "" = off
@@ -58,7 +59,7 @@ class Settings:
 
 ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice",
-       "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MCP_URL": "mcp_url",
+       "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
        "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}
 

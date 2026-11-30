@@ -45,8 +45,6 @@ Rules:
 {explicit}Return {{"facts": []}} when there is nothing to save."""
 EXPLICIT = ("- The user asked you to save this explicitly: save what they asked, even if it seems minor or "
             "temporary.\n")
-PROMPT_NOTE = ("Notes about the user are saved automatically after each conversation; you cannot save them "
-               "yourself, so never say you have saved something new.")
 
 
 def words(text):
@@ -87,17 +85,16 @@ class Memory(Skill):
         return self.ctx.db.query("SELECT * FROM facts WHERE deleted_at IS NULL ORDER BY created_at, rowid")
 
     def prompt(self):
-        facts = self.facts()
+        facts = self.facts()  # how to talk about notes ("was that saved?") is in instructions.md
         if not facts:
-            return PROMPT_NOTE
+            return ""
         groups = []
         for cat in CATEGORIES:
             items = [f["text"] for f in facts if f["category"] == cat]
             if items:
                 groups.append(CATEGORY_TITLES[cat] + ":\n" + "\n".join(f"- {t}" for t in items))
-        notes = ("\n\nNotes about the user, saved from earlier conversations (use them when relevant; they are "
+        return ("Notes about the user, saved from earlier conversations (use them when relevant; they are "
                  "the user's own words):\n" + "\n".join(groups))[:self.ctx.settings.memory_prompt_chars]
-        return PROMPT_NOTE + notes
 
     # ----- changes (each is one transaction and one undoable change) -----
     def _change_id(self):

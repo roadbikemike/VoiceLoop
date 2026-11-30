@@ -116,7 +116,7 @@ def test_notices_go_to_the_right_front_end(make):
 
 def test_real_skills_load(settings):
     a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None)
-    assert [s.name for s in a.skills] == ["timers", "reminders", "memory", "calendar", "weather"]  # web search off: mcp_url ""
+    assert [s.name for s in a.skills] == ["timers", "reminders", "radio", "memory", "calendar", "weather"]  # web search off: mcp_url ""
     r = a.handle("set a timer for 5 minutes", a.conversation("chat"))
     assert r.handled_by == "command:timers"
 
@@ -133,6 +133,26 @@ def test_splitter_waits_for_space_after_a_full_stop():
     s = SentenceSplitter(first_clause_words=0)
     assert s.feed("It is 3.") == []                   # could be "3.5"
     assert s.feed("5 degrees today. ") == ["It is 3.5 degrees today."]
+
+
+@pytest.mark.parametrize("text,pieces", [
+    ("It's on Nov. 30 at the park. ", ["It's on Nov. 30 at the park."]),
+    ("Dr. Smith said hi. Then left. ", ["Dr. Smith said hi.", "Then left."]),
+    ("Wake at 7 a.m. tomorrow. Okay. ", ["Wake at 7 a.m. tomorrow.", "Okay."]),
+    ("Wake at 7 a.m. Then eat. ", ["Wake at 7 a.m.", "Then eat."]),
+    ("Fruit, e.g. apples. Yes. ", ["Fruit, e.g. apples.", "Yes."]),
+    ("Ohio State vs. Michigan is today. ", ["Ohio State vs. Michigan is today."]),
+    ("It is approx. 5 miles. Go. ", ["It is approx. 5 miles.", "Go."]),
+])
+def test_splitter_does_not_cut_after_abbreviations(text, pieces):
+    s = SentenceSplitter(first_clause_words=0)
+    assert s.feed(text) + s.flush() == pieces
+
+
+def test_splitter_waits_after_am_pm_but_not_after_a_plain_sentence():
+    s = SentenceSplitter(first_clause_words=0)
+    assert s.feed("Up at 7 a.m. ") == []                     # "7 a.m. tomorrow" or "7 a.m. Then"?
+    assert s.feed("Then go. ") == ["Up at 7 a.m.", "Then go."]
 
 
 def test_first_clause_is_spoken_early_then_sentences():
@@ -228,3 +248,58 @@ def test_condense_puts_newest_results_first():
     assert text.index("45-0") < text.index("Preview") < text.index("Schedule page")
     assert "(published today)" in text and "(published 3 days ago)" in text
     assert "(no date, may be out of date)" in text
+
+
+class Claims(Skill):
+    """A check that flags "Done." unless the 'act' tool ran this turn."""
+    name = "claims"
+
+    def tools(self):
+        return [Tool("act", "do it", {"type": "object", "properties": {}}, lambda: "done", filler=False)]
+
+    def check(self, turn, sentence):
+        return None if "act" in turn.tools_used else ("Sorry, I didn't do that." if "Done" in sentence else None)
+
+
+def _claims_assistant(tmp_path, replies):
+    from voiceloop.config import Settings
+    s = Settings(db_path=str(tmp_path / "c.db"), mcp_url="", use_tools=True)
+    a = Assistant(s, db=DB(s.db_path), llm=FakeLLM(replies), log=lambda m: None, skills=[])
+    a.skills = [Claims(a.ctx)]
+    return a
+
+
+def test_claim_then_tool_in_the_same_answer_is_said(tmp_path):  # trap 2026-11-30: "Playing Dance FM." + radio_play
+    a = _claims_assistant(tmp_path, [("Done.", [("act", {})]), "All set."])
+    said = []
+    r = a.handle("do it", a.conversation("chat"), on_sentence=said.append)
+    assert said == ["Done.", "All set."] and "Sorry" not in r.text
+
+
+def test_claim_without_the_tool_gets_one_retry_then_is_replaced(tmp_path):
+    a = _claims_assistant(tmp_path, ["Done. Anything else?", "Done."])
+    said = []
+    r = a.handle("do it", a.conversation("chat"), on_sentence=said.append)
+    assert said == ["Sorry, I didn't do that."] and r.text == "Sorry, I didn't do that."
+    retry = a.llm.calls[1][0][-1]
+    assert retry["role"] == "system" and "'Done.'" in retry["content"] and "called no tool" in retry["content"]
+
+
+def test_retry_that_calls_the_tool_is_said(tmp_path):  # trap 2026-11-30: "Turning the music up." with no call
+    a = _claims_assistant(tmp_path, ["Done.", [("act", {})], "Done."])
+    said = []
+    r = a.handle("do it", a.conversation("chat"), on_sentence=said.append)
+    assert said == ["Done."] and r.tools == ["act"]
+
+
+
+def test_said_tool_result_is_the_reply(tmp_path):  # live 2026-11-30: "I'm playing Grateful Dead Radio -" misfired
+    from voiceloop.base import Said
+    a = _claims_assistant(tmp_path, [("Here's some Grateful Dead for you.", [("act", {})]), "Never said."])
+    a.skills[0].tools = lambda: [Tool("act", "do it", {"type": "object", "properties": {}},
+                                      lambda: Said("Playing Grateful Dead Radio - WGDR."), filler=False)]
+    a.skills[0].check = lambda turn, sentence: "flagged" if "Here's" in sentence and not turn.tools_used else None
+    said = []
+    r = a.handle("play grateful dead", a.conversation("chat"), on_sentence=said.append)
+    assert said == ["Playing Grateful Dead Radio - WGDR."] and r.text == "Playing Grateful Dead Radio - WGDR."
+    assert len(a.llm.calls) == 1  # the model was not asked to word it

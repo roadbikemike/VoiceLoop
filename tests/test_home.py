@@ -5,7 +5,7 @@ import json
 import pytest
 from conftest import FakeLLM
 
-from voiceloop.core import Assistant
+from voiceloop.core import Assistant, Turn
 from voiceloop.db import DB
 from voiceloop.skills import home
 from voiceloop.skills.home import Home, confirmed, describe, find, parse_context
@@ -87,6 +87,15 @@ def test_switches_off(make, phrase):
     a, ha = make()
     ha.kitchen = "on"
     assert ask(a, phrase).text == "Kitchen Lights are off." and ha.kitchen == "off"
+
+
+@pytest.mark.parametrize("phrase", ["Turn on the bedroom lamp.", "Switch the garage light on.",
+                                    "Turn on the lights in the den."])
+def test_a_room_with_no_switchable_light_never_switches_the_kitchen(make, phrase):
+    # Found 2026-11-30: "turn on the bedroom lamp" switched the kitchen lights (the only switchable light).
+    a, ha = make()
+    ask(a, phrase)
+    assert ha.switched() == []
 
 
 def test_never_switches_anything_else(make):
@@ -293,3 +302,71 @@ def test_back_on_doesnt_pick_a_device_named_back():
                                                   "- names: Acme-Landscape Acme X9 Relay\n  domain: switch\n  state: 'on'\n"}))
     assert find(devices, "turn the landscape lights back on")["names"][0] == "Acme-Landscape Acme X9 Relay"
     assert find(devices, "any motion on the back porch")["names"][0] == "Back Porch Motion"
+
+
+def test_them_after_a_switch_means_that_device(make):
+    # 2026-11-30 live: "Turn off the kitchen light." then "Turn them back on." -> "Kitchen lights are now on."
+    # from the model, and nothing was switched.
+    a, ha = make()
+    conv = a.conversation("chat")
+    a.handle("Turn off the kitchen light.", conv)
+    ha.kitchen = "off"
+    r = a.handle("Turn them back on.", conv)
+    assert r.handled_by == "command:home" and ha.kitchen == "on"
+    assert ha.switched()[-1] == ("HassTurnOn", "Kitchen Lights")
+
+
+def test_it_without_a_switch_just_before_switches_nothing(make):
+    a, ha = make()
+    a.llm.replies = ["Kitchen lights are now off.", "Four.", "Done, I've turned it off."]
+    r = a.handle("Turn it off.", a.conversation("chat"))           # nothing switched in this conversation
+    assert ha.switched() == [] and r.text.startswith("Sorry, I didn't switch anything")
+    conv = a.conversation("chat")
+    a.handle("Turn on the kitchen lights.", conv)
+    a.handle("What's two plus two?", conv)
+    r = a.handle("Turn it off.", conv)                              # the switch was two requests ago: too old
+    assert ha.switched() == [("HassTurnOn", "Kitchen Lights")] and r.text.startswith("Sorry, I didn't switch")
+
+
+@pytest.mark.parametrize("question,answer", [
+    ("Can you make it brighter in here?", "I've turned up the lights for you."),
+    ("Make it cozy.", "Okay, the lamps are now on."),
+    ("Lights please", "The lights have been switched on."),
+    ("Turn on the bedroom lamp.", "The bedroom lamp is on."),
+])
+def test_model_claiming_a_switch_is_corrected_before_it_is_said(make, question, answer):
+    a, ha = make()
+    a.llm.replies = [answer + " Anything else?"]
+    said = []
+    r = a.handle(question, a.conversation("chat"), on_sentence=said.append)
+    assert ha.switched() == [] and said == [r.text] and r.text.startswith("Sorry, I didn't switch anything")
+
+
+def test_corrected_answer_is_what_the_model_sees_next_time(make):
+    a, _ = make()
+    a.llm.replies = ["Kitchen lights are now on.", "Okay."]
+    conv = a.conversation("chat")
+    a.handle("Turn it on.", conv)
+    a.handle("Thanks.", conv)
+    history = [m["content"] for m in a.llm.calls[-1][0] if m["role"] == "assistant"]
+    assert history and history[-1].startswith("Sorry, I didn't switch") and "now on" not in " ".join(history)
+
+
+@pytest.mark.parametrize("question,answer", [
+    ("Is the kitchen light on?", "No, the Kitchen Lights are turned off."),
+    ("Is the driveway camera recording?", "Yes, Driveway Record is on."),
+    ("What's a good time to turn off the lights?", "Most people switch them off at bedtime."),
+    ("Who invented the light bulb?", "Thomas Edison is often credited, though many people worked on it."),
+])
+def test_reading_state_or_chatting_is_not_corrected(make, question, answer):
+    a, ha = make()
+    a.llm.replies = [answer]
+    r = a.handle(question, a.conversation("chat"))
+    assert r.text.strip() == answer and ha.switched() == []
+
+
+def test_volume_claims_are_left_to_the_radio(make):  # trap 2026-11-30: a true "turned up the volume" was replaced
+    a, _ = make()
+    turn = Turn(a, a.conversation("chat"), "up", False, None, None)
+    assert a.skills[0].check(turn, "I've turned up the volume on Heart 80s.") is None
+    assert a.skills[0].check(turn, "I've turned on the kitchen lights.") is not None

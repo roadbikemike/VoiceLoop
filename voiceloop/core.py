@@ -9,21 +9,33 @@ handle() order: skill commands (code) -> skill before_llm hooks -> the model wit
 sentence by sentence -> after_turn hooks in the background. Every turn is logged in the database.
 """
 import json
+import os
 import re
 import threading
 import time
 from dataclasses import dataclass, field
 
 from . import config as config_mod
-from .base import Context, Notice
+from .base import Context, Notice, Said
 from .db import DB, now_text
 from .llm import LLM
 from .skills import load_skills
+from .speech.spoken import NO_SPLIT
 
-SYSTEM = ("You are a helpful voice assistant. Answer briefly and plainly, in one to three sentences. "
-          "Your answers are spoken aloud, so no markdown, lists, URLs or symbols. "
-          "You can't follow up later on your own, so never promise to (\"I'll let you know\").")
+INSTRUCTIONS = os.path.join(os.path.dirname(__file__), "instructions.md")  # how the model should behave; plain text
+
+
+def load_instructions(path=INSTRUCTIONS):
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
+
+
+SYSTEM = load_instructions()
 MAX_TOOL_ROUNDS = 5
+# Trap 2026-11-30: asked "up." while music played, the model wrote "Turning the music up." and called no tool. A
+# check flags such a sentence; instead of only replacing it, the model gets one more round with this note.
+RETRY = ("Your reply was going to say: {draft!r} But you called no tool, so nothing happened and that would be "
+         "false. If one of your tools does it, call that tool now. Otherwise say briefly and plainly that you can't.")
 
 # Questions worth a few seconds of thought: arithmetic with numbers, planning, comparing, explaining, advice.
 # Everything else (chat, facts, commands, lookups) answers at once.
@@ -113,10 +125,10 @@ class SentenceSplitter:
         self.buf += piece
         out = []
         while True:
-            m = re.search(r"^(.*?[.!?])\s+(.*)$", self.buf, re.S)
-            if m and len(m.group(1)) > 3:
-                out.append(m.group(1).strip())
-                self.buf = m.group(2)
+            m = next((m for m in re.finditer(r"[.!?]\s+", self.buf) if self._ends_sentence(m)), None)
+            if m:
+                out.append(self.buf[:m.start() + 1].strip())
+                self.buf = self.buf[m.end():]
                 continue
             if not self.started and not out and self.first_clause_words:
                 c = re.search(r"^(.*?(?:[,;:]|\s[-\u2014]))\s+(.*)$", self.buf, re.S)
@@ -126,6 +138,16 @@ class SentenceSplitter:
             break
         self.started = self.started or bool(out)
         return out
+
+    def _ends_sentence(self, m):
+        """'. ' ends a sentence unless it's too short, follows an abbreviation ("Nov. 30", "Dr. Smith", "e.g.
+        apples"), or the next word starts lowercase or with a digit ("7 a.m. tomorrow", "approx. 5")."""
+        head, rest = self.buf[:m.start() + 1], self.buf[m.end():]
+        if len(head.strip()) <= 3 or NO_SPLIT.search(head):
+            return False
+        if not rest:  # nothing after it yet: a plain sentence goes now (speed); "7 a.m. " waits for the next word
+            return not re.search(r"\b[ap]\.\s?m\.$", head, re.I)
+        return not (rest[0].islower() or rest[0].isdigit())
 
     def flush(self):
         rest, self.buf = self.buf.strip(), ""
@@ -162,7 +184,9 @@ class Assistant:
         self.llm = llm or LLM(self.settings.model, self.settings.ollama_url, self.settings.num_ctx)
         self.log = log
         self._notifiers = {}  # source -> function(Notice)
-        self.ctx = Context(self.settings, self.db, self.llm, clock, self._log, self.notify)
+        self._players = {}    # source -> music player (front ends that can play music)
+        self.ctx = Context(self.settings, self.db, self.llm, clock, self._log, self.notify,
+                           player=self._players.get)
         self.skills = skills if skills is not None else load_skills(self.ctx)
         self.ctx.skills = {s.name: s for s in self.skills}
 
@@ -184,6 +208,11 @@ class Assistant:
     def add_notifier(self, source, fn):
         """A front end registers how it delivers notices (speak, print, send to a device)."""
         self._notifiers[source] = fn
+
+    def add_player(self, source, player):
+        """A front end that can play music (radio skill) registers its player: play(url, name), stop(), playing,
+        now, volume(delta)."""
+        self._players[source] = player
 
     def notify(self, notice: Notice):
         targets = [self._notifiers[notice.source]] if notice.source in self._notifiers else \
@@ -246,18 +275,64 @@ class Assistant:
     def _ask_model(self, turn, reply, t0, on_text):
         conv, split = turn.conversation, SentenceSplitter(self.settings.first_clause_words)
 
+        correction = []  # a skill's check replaced a sentence: say that instead, drop the rest of this answer
+        # A sentence a check flags is held (with everything after it) until the model's answer for this round is
+        # complete and its tools have run: "Playing Dance FM." followed by the radio_play call in the same answer
+        # is true once the tool has run (trap 2026-11-30: it was replaced before the tool ran).
+        held = []
+
+        def flagged(sentence):
+            for s in self.skills:
+                fixed = s.check(turn, sentence)
+                if fixed:
+                    return s, fixed
+            return None
+
+        def out(sentence):
+            if turn.on_sentence:
+                turn.on_sentence(sentence)
+
+        def speak(sentence):
+            if correction:
+                return
+            if held or flagged(sentence):
+                held.append(sentence)
+                return
+            out(sentence)
+
+        def settle(retry=False):
+            """Say the held sentences that are now fine. The first one still flagged is replaced by the check's
+            correction, or, with retry, dropped (with the rest) and returned so the model can try again."""
+            pending = held[:]
+            held.clear()
+            for sentence in pending:
+                if correction:
+                    return None
+                f = flagged(sentence)
+                if f and retry:
+                    self.log(f"[{f[0].name}: held {sentence!r}; asking the model to use its tool]")
+                    return sentence
+                if f:
+                    s, fixed = f
+                    correction.append(fixed)
+                    self.log(f"[{s.name}: replaced {sentence!r}]")
+                    if on_text:
+                        on_text(f"\n[corrected] {fixed}")
+                    out(fixed)
+                    return None
+                out(sentence)
+            return None
+
         def emit(piece):
             if reply.first_word_at is None:
                 reply.first_word_at = time.time()
                 reply.first_word_s = reply.first_word_at - t0
-            if on_text:
+            if on_text and not correction:
                 on_text(piece)
             for sentence in split.feed(piece):
-                if turn.on_sentence:
-                    turn.on_sentence(sentence)
+                speak(sentence)
 
-        tools = self.tools() if self.settings.use_tools else {}
-        specs = [t.spec() for t in tools.values()]
+        tools, specs = {}, []  # refreshed every round: a tool that failed this turn (search down) is withdrawn
 
         def run(messages, think, deadline=None):
             """Stream one model answer. Returns (text, tool calls, thinking, interrupted).
@@ -280,9 +355,15 @@ class Assistant:
                     calls += value
             return full, calls, notes, False
 
+        retry_note, retried = None, False
         for _ in range(MAX_TOOL_ROUNDS):
+            tools = self.tools() if self.settings.use_tools else {}
+            specs[:] = [t.spec() for t in tools.values()]
             messages = [{"role": "system", "content": self.system_prompt()}] + fit_history(
                 conv.history, self.settings.history_chars, self.settings.max_turns)
+            if retry_note:
+                messages.append({"role": "system", "content": retry_note})
+                retry_note = None
             if turn.think == "budget":  # think for a few seconds, then answer from the notes if not done
                 turn.think = False       # only once; a later round (after a tool) answers at once
                 started = time.time()
@@ -299,12 +380,22 @@ class Assistant:
                 reply.text, reply.interrupted = full, True
                 return reply
             if not calls:
-                conv.history.append({"role": "assistant", "content": full})
-                reply.text = full
+                for sentence in split.flush():
+                    speak(sentence)
+                draft = settle(retry=not retried and bool(specs))
+                if draft:  # it said it did something but called no tool: one more try, with the tools
+                    retried, retry_note = True, RETRY.format(draft=draft)
+                    if on_text:
+                        on_text(" [retrying]\n")
+                    continue
+                text = correction[0] if correction else full
+                conv.history.append({"role": "assistant", "content": text})
+                reply.text = text
                 break
             conv.history.append({"role": "assistant", "content": full, "tool_calls": calls})
-            if not turn.said_filler:
+            if not turn.said_filler and any(getattr(tools.get(c["function"]["name"]), "filler", True) for c in calls):
                 turn.say("Let me check.")
+            finals = []  # tool results that are the answer (base.Said)
             for call in calls:
                 name, args = call["function"]["name"], call["function"].get("arguments") or {}
                 started = time.time()
@@ -315,9 +406,28 @@ class Assistant:
                 self.log(f"[{name}: {json.dumps(args)}] ({time.time() - started:.1f}s)")
                 conv.history.append({"role": "tool", "tool_name": name, "content": str(result)})
                 turn.tools_used.append(name)
+                if isinstance(result, Said):
+                    finals.append(str(result))
+            if finals:
+                # The code's own report is the reply; the model's words about it are dropped (live 2026-11-30: it
+                # said "Playing <a made-up station>", and a check comparing its wording with the truth misfired).
+                held.clear()
+                split.flush()
+                text = " ".join(finals)
+                if reply.first_word_at is None:
+                    reply.first_word_at = time.time()
+                    reply.first_word_s = reply.first_word_at - t0
+                if on_text:
+                    on_text(("\n" if full.strip() else "") + text)
+                for sentence in finals:
+                    out(sentence)
+                conv.history.append({"role": "assistant", "content": text})
+                reply.text = text
+                return reply
+            settle()  # sentences held this round are judged now that its tools have run
         for sentence in split.flush():
-            if turn.on_sentence:
-                turn.on_sentence(sentence)
+            speak(sentence)
+        settle()
         return reply
 
     def _finish(self, turn, reply):

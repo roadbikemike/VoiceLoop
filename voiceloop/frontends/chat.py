@@ -34,6 +34,9 @@ def main(speak=None):
             sp.say(n.text)
             sp.wait()
     assistant.add_notifier(SOURCE, notify)
+    from .player import RadioPlayer
+    player = RadioPlayer(s.music_output, log=lambda m: print(f"  {m}", flush=True))
+    assistant.add_player(SOURCE, player)  # "play 80s music" plays on the Mac speaker
     print(f"Loading {s.model}...", flush=True)
     assistant.start()
     conv = assistant.conversation(SOURCE)
@@ -53,6 +56,7 @@ def main(speak=None):
                 continue
             print("jarvis> ", end="", flush=True)
             sp = voice() if voice else None
+            player.duck(sp is not None)  # music down while the answer is spoken
             try:
                 reply = assistant.handle(text, conv, on_text=lambda p: print(p, end="", flush=True),
                                          on_sentence=sp.say if sp else None)
@@ -63,12 +67,15 @@ def main(speak=None):
                     sp.stop()
                 print("\n  (stopped)")
                 continue
+            finally:
+                player.duck(False)
             print(f"\n  ({reply.handled_by}, first word {reply.first_word_s or 0:.2f}s"
                   + (f", tools: {', '.join(reply.tools)}" if reply.tools else "") + ")")
     except KeyboardInterrupt:
         pass
     finally:
         conv.close()
+        player.stop()
     sys.exit(0)
 
 
