@@ -18,3 +18,5 @@ config.toml
 # speaker firmware: upstream checkout and this network's addresses
 firmware/xiaozhi-esp32/
 firmware/local.env
+# local run logs
+*.log
