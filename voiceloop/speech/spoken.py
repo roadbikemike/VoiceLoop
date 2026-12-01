@@ -202,6 +202,56 @@ NO_SPLIT = re.compile(r"(?:\b(?:Mr|Mrs|Ms|Dr|St|Mt|vs|approx|No|Jan|Feb|Mar|Apr|
                       r"\be\.g|\bi\.e)\.$")
 
 
+STREET = {"St": "Street", "Rd": "Road", "Ave": "Avenue", "Av": "Avenue", "Dr": "Drive", "Ln": "Lane", "Ct": "Court",
+          "Blvd": "Boulevard", "Pkwy": "Parkway", "Hwy": "Highway", "Cir": "Circle", "Pl": "Place", "Ter": "Terrace",
+          "Trl": "Trail", "Tr": "Trail", "Pike": "Pike", "Sq": "Square", "Cv": "Cove", "Xing": "Crossing", "Pt": "Point",
+          "Holw": "Hollow", "Rdg": "Ridge", "Run": "Run", "Way": "Way", "Loop": "Loop", "Pass": "Pass", "Path": "Path"}
+STREET_WORDS = ("Street Road Avenue Drive Lane Court Boulevard Parkway Highway Circle Place Terrace Trail Square Cove "
+                "Crossing Point Hollow Ridge Row Alley").split()
+COMPASS = {"N": "North", "S": "South", "E": "East", "W": "West", "NE": "Northeast", "NW": "Northwest",
+           "SE": "Southeast", "SW": "Southwest"}
+# "4821 Juniper Trl": a house number, an optional direction, 1-4 capitalised words (or "3rd"), then a street type
+ADDRESS = re.compile(r"(?<![\w$.,])(\d{1,5})\s+(?:(N|S|E|W|NE|NW|SE|SW|North|South|East|West)\.?\s+)?"
+                     r"((?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))(?:\s+[A-Z][a-z]+){0,3}?)\s+"
+                     rf"({'|'.join(sorted(set(STREET) | set(STREET_WORDS), key=len, reverse=True))})\b(\.(?=\s*,))?")
+STATES = dict(zip(
+    "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA "
+    "RI SC SD TN TX UT VT VA WA WV WI WY DC".split(),
+    ["Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware", "Florida",
+     "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky", "Louisiana", "Maine",
+     "Maryland", "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada",
+     "New Hampshire", "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio", "Oklahoma",
+     "Oregon", "Pennsylvania", "Rhode Island", "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah", "Vermont",
+     "Virginia", "Washington", "West Virginia", "Wisconsin", "Wyoming", "DC"]))
+# "Millbrook, KS 67000" / "Denver, CO.": after a capitalised place name and a comma. Without a ZIP code, two-letter
+# words that are also English (OK, IN, ME, OR, HI) are left alone.
+STATE_ZIP = re.compile(r"(?<=[a-z]), (?!(?:OK|IN|ME|OR|HI)(?!\s+\d{5}))(" + "|".join(STATES) + r")(?:\s+(\d{5})(?:-\d{4})?)?(?=[\s.,;!?]|$)")
+
+
+def house_number(n):
+    """How people say a house number: 123 'one twenty-three', 4821 'forty-eight twenty-one', 1005 'ten oh five'."""
+    if n < 100:
+        return str(n)
+    if n >= 10000:
+        return f"{ONES[n // 10000]} {house_number(n % 10000)}" if n % 10000 >= 1000 else digits(str(n))
+    high, low = divmod(n, 100)
+    if low == 0:
+        return f"{ONES[high // 10]} thousand" if high % 10 == 0 else f"{below_100(high)} hundred"
+    return f"{below_100(high)} {'oh ' + ONES[low] if low < 10 else below_100(low)}"
+
+
+def _address(m):
+    num, way, name, kind = m.group(1), m.group(2), m.group(3), m.group(4)
+    way = (COMPASS.get(way, way) + " ") if way else ""
+    return f"{house_number(int(num))} {way}{name} {STREET.get(kind, kind)}"
+
+
+def _state(m):
+    if not m.group(2) and m.string[:m.start()].endswith(STATES[m.group(1)]):
+        return m.group()  # "Michigan, MI." already says it
+    return f", {STATES[m.group(1)]}"  # the ZIP code is not spoken (founder 2026-11-30); text and Telegram keep it
+
+
 def _long_number(m):  # round numbers ("8000000 people") stay numbers; codes rarely end in 000
     return m.group() if m.group().endswith("000") else digits(m.group())
 
@@ -209,6 +259,8 @@ def _long_number(m):  # round numbers ("8000000 people") stay numbers; codes rar
 # In order: each rule sees the text the ones before it left (phone numbers before ranges, dates before years,
 # years before prices so "$1961" is never "nineteen sixty-one dollars").
 RULES = [
+    (ADDRESS, _address),
+    (STATE_ZIP, _state),
     (DEGREES, _degrees),
     (US_PHONE, _us),
     (INTL_PHONE, _intl),

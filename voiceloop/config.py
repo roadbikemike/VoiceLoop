@@ -18,7 +18,8 @@ class Settings:
     max_turns: int = 10               # back-and-forths kept in one conversation
     holiday_country: str = "US"       # calendar skill: country code for holidays
     home_city: str = ""               # e.g. "Portland, Oregon" for "what's the weather?"
-    music_output: str = ""            # radio: part of an output device's name ("" = the Mac's built-in speakers)
+    telegram_env: str = os.path.join(HERE, "data", "telegram.env")  # watches: TELEGRAM_BOT_TOKEN, TELEGRAM_HOME_CHANNEL
+    music_output: str = ""          # radio: part of an output device's name ("" = the Mac's built-in speakers)
     # skills
     use_tools: bool = True            # internet lookups
     mcp_url: str = "https://search.parallel.ai/mcp"  # free keyless web search MCP; "" = off
@@ -84,7 +85,7 @@ def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
             setattr(s, name, _cast(kinds[name], environ[env]))
     if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
         s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
-    for name in ("ha_token_file", "device_secret_file", "mcp_key_file"):
+    for name in ("ha_token_file", "device_secret_file", "mcp_key_file", "telegram_env"):
         if not os.path.isabs(getattr(s, name)):
             setattr(s, name, os.path.join(HERE, getattr(s, name)))
     return s

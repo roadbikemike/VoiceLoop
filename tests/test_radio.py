@@ -15,12 +15,16 @@ STATIONS = {
     "christmas": [{"name": "Christmas FM Non-stop!", "url": "http://x/xmas", "tags": "christmas", "clickcount": 2500},
                   {"name": "Smooth Christmas", "url": "http://x/smooth", "tags": "christmas", "clickcount": 70}],
     "jazz": [{"name": "Jazz24", "url": "http://x/jazz24", "tags": "jazz", "clickcount": 400}],
+    "grateful,dead": [{"name": "Grateful Dead Radio", "url": "http://x/gd", "tags": "", "clickcount": 500}],
 }
 
 
 class FakeDirectory:
     def __init__(self):
         self.down = False
+
+    def suggest(self, query):
+        return {"greatful dead": "grateful dead", "jaz": "jazz"}.get(query)
 
     def search(self, terms):
         if self.down:
@@ -231,6 +235,11 @@ def test_model_talking_about_music_is_fine(setup):
     ("101 SMOOTH JAZZ", "101 Smooth JAZZ"),
     ("WUNC 91.5 NPR Newscast", "WUNC 91.5 NPR Newscast"),
     ("Christmas FM Non-stop!", "Christmas FM Non-stop!"),
+    ("SomaFM Underground 80s (128k MP3)", "SomaFM Underground 80s"),     # live 2026-11-30: bitrates were said
+    ("SomaFM Christmas Lounge 256k", "SomaFM Christmas Lounge"),
+    ("Grateful Dead (MP3)", "Grateful Dead"),
+    ("Radio Paradise Rock Mix AAC", "Radio Paradise Rock Mix"),
+    ("Jazz24 [AAC/64 kbit]", "Jazz24"),
     ("  # Classic Rock 70s 80s 90s Mix ", "Classic Rock 70s 80s 90s Mix"),
 ])
 def test_display_names(name, said):  # real names from the directory, 2026-11-30
@@ -261,7 +270,7 @@ def test_prompt_says_what_plays(setup):  # live: the model said "say play some m
     assert r.prompt() == ""
 
 
-@pytest.mark.parametrize("sentence", ["Quieting the music.", "Playing the next song.", "lowering the volume",
+@pytest.mark.parametrize("sentence", ["Quieting the music.", "Playing the next song.", "lowering the volume", "loudening the music.", "radio_control(action='stop')",
                                       "I've turned up the volume on Heart 80s.", "Stopping Heart 80s."])
 def test_music_action_without_tool_is_replaced(setup, sentence):  # trap 2026-11-30, tools offered, none called
     r, player = setup
@@ -291,3 +300,63 @@ def test_bare_playing_claim_is_caught(setup):  # live 2026-11-30, nothing was pl
     t = T("play greatful dead")
     assert r.check(t, "Playing Australian Digital Radio Network - Grateful Dead (MP3).") is not None
     assert r.check(t, "Nothing is playing right now.") is None
+
+
+
+def test_curated_and_better_streams_first():  # founder 2026-11-30: rank by rating and sound, not recent clicks
+    stations = [
+        {"name": "Big 80s Hits", "url": "u1", "votes": 900, "bitrate": 128},
+        {"name": "SomaFM Underground 80s (128k MP3)", "url": "u2", "votes": 300, "bitrate": 128},
+        {"name": "SomaFM Underground 80s (64k AAC)", "url": "u3", "votes": 50, "bitrate": 64},
+        {"name": "Tinny 80s", "url": "u4", "votes": 5000, "bitrate": 48},
+        {"name": "Loved 80s", "url": "u5", "votes": 2000, "bitrate": 192},
+    ]
+    names = [s["name"] for s in radio.rank(stations, ["80s"])]
+    assert names == ["SomaFM Underground 80s (128k MP3)", "Loved 80s", "Big 80s Hits", "Tinny 80s"]
+
+
+def test_curated_only_wins_when_it_fits():  # live: "play jazz" picked a spy-lounge channel tagged jazz
+    stations = [{"name": "SomaFM Secret Agent (128k MP3)", "url": "a", "votes": 36000, "bitrate": 128},
+                {"name": "Jazz24", "url": "b", "votes": 390, "bitrate": 256},
+                {"name": "Smooth Jazz Hits", "url": "c", "votes": 900, "bitrate": 128}]
+    assert [s["name"] for s in radio.rank(stations, ["jazz"])][0] == "Jazz24"
+
+
+
+def test_close_spelling_is_played(setup):  # live 2026-11-30: "play some greatful dead" found nothing
+    r, player = setup
+    assert r.commands(T("play some greatful dead")) == "Playing Grateful Dead Radio."
+    assert r.commands(T("play jaz")) == "Playing Jazz24."
+
+
+def test_play_claim_without_a_station_says_so(setup):  # live: it said "I didn't change the music" instead
+    r, player = setup
+    r.commands(T("play jazz"))
+    assert r.check(T("play some polka dubstep"), "Playing polka dubstep radio.") == \
+        "Sorry, I couldn't find a polka dubstep station."
+
+
+
+@pytest.mark.parametrize("query, candidate, ok", [
+    ("greatful dead", "grateful dead", True), ("led zepplin", "led zeppelin", True), ("metalica", "metallica", True),
+    ("clasical", "classical", True), ("polka dubstep", "post dubstep", False), ("jazz", "jazz funk", False)])
+def test_close_enough(query, candidate, ok):
+    assert radio.close_enough(query, candidate) == ok
+
+
+def test_dropped_station_moves_to_the_next_and_says_so(setup, ctx):
+    r, player = setup
+    player.on_drop = None
+    r.commands(T("play 80s music"))
+    assert player.on_drop is not None  # the skill handles drops for this player
+    r.dropped("headset", "Heart 80s")
+    assert player.now == "80s Drive"
+    assert [(n.text, n.source) for n in ctx.notices] == [("Heart 80s stopped. Playing 80s Drive.", "headset")]
+
+
+def test_dropped_with_none_left_stops_and_says_so(setup, ctx):
+    r, player = setup
+    r.commands(T("play jazz"))
+    r.dropped("headset", "Jazz24")
+    assert not player.playing
+    assert ctx.notices[-1].text == "Jazz24 stopped, and I couldn't find another jazz station that works."

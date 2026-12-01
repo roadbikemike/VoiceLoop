@@ -27,15 +27,21 @@ def main(speak=None):
         tts.warm()
         voice = lambda: Speaker(tts, output)  # noqa: E731 (a fresh one per answer: "stop" cancels it for good)
 
+    from .player import RadioPlayer
+    player = RadioPlayer(s.music_output, log=lambda m: print(f"  {m}", flush=True))
+
     def notify(n):
         print(f"\n\a  >> {n.text}\nyou> ", end="", flush=True)
         if voice:
-            sp = voice()
-            sp.say(n.text)
-            sp.wait()
+            was = player.ducked
+            player.duck(True)  # music down while a timer, reminder or station notice is spoken
+            try:
+                sp = voice()
+                sp.say(n.text)
+                sp.wait()
+            finally:
+                player.duck(was)
     assistant.add_notifier(SOURCE, notify)
-    from .player import RadioPlayer
-    player = RadioPlayer(s.music_output, log=lambda m: print(f"  {m}", flush=True))
     assistant.add_player(SOURCE, player)  # "play 80s music" plays on the Mac speaker
     print(f"Loading {s.model}...", flush=True)
     assistant.start()

@@ -68,3 +68,21 @@ def test_no_microphone_falls_back_to_spoken_typed_chat(monkeypatch):
     assert opened == [headset.config.load().speak]
     monkeypatch.setattr(sd, "query_devices", lambda kind=None: {"name": "Headset", "max_input_channels": 1})
     assert audio_io.has_input() is True
+
+
+def test_notice_lowers_the_music_and_restores_it(settings, monkeypatch):  # 2026-11-30: timers rang over full music
+    from voiceloop.base import Notice
+    from voiceloop.core import Assistant
+    from voiceloop.db import DB
+    from voiceloop.frontends import headset
+    from conftest import FakeLLM
+    settings.speak = False
+    h = headset.Headset(settings, assistant=Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(),
+                                                       log=lambda m: None, skills=[]))
+    seen = []
+    monkeypatch.setattr(headset.subprocess, "run", lambda *a, **k: seen.append(h.player.ducked))
+    h.deliver(Notice("Your timer is done.", alarm=True))
+    assert seen == [True, True] and h.player.ducked is False
+    h.player.duck(True)  # a conversation has it down: stays down after the notice
+    h.deliver(Notice("Reminder.", alarm=True))
+    assert h.player.ducked is True

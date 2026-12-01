@@ -219,9 +219,35 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
   model's own words that turn are dropped, and it isn't asked to word it. The name-matching check is gone. Full
   trap run 95/99: D6 open; R6 2/3 ("I will stop the radio now", no tool: a promise the check doesn't catch);
   R7 2/3 (no tool even after the retry; the check said so honestly).
+- 2026-11-30: radio polish. Stations ranked by listener votes and stream quality (curated ad-free stations,
+  SomaFM / Radio Paradise / KEXP / Jazz24 / WFMU / BBC, count as one tier better), not this week's clicks; bitrates
+  aren't read out. A search that finds nothing tries the closest real spelling from the directory's tags and
+  station names ("greatful dead" -> "grateful dead"; every word must be close, so "polka dubstep" is not turned
+  into "post dubstep"). A stream that drops is reopened once; if that brings no audio the next station from the
+  same search plays and Jarvis says so ("X stopped. Playing Y."), or it stops and says so. Music is lowered for
+  timer, reminder and station notices too, not only while you talk. Not yet seen live: a real dropout.
 - 2026-11-29: room-speaker server (Xiaozhi protocol v1, checked against the firmware source). Pre-registered fake-
   speaker test (tools/fake_device.py, real Whisper/Ollama/Kokoro/Opus over the network): hello 0.71 s, abort -> tts stop
   at once with no voice after it, protocol order and idle close PASS. FAIL: 9/10 right (macOS `say`'s "hot" was heard as
   "hard"), and last word -> first voice median 2.23 s (2.07-2.59 s) against a 2.0 s rule. Not yet run on the real speaker.
 - Tested with a Bluetooth headset (16 kHz mono mic over HFP). Remote-desktop tools may forward the Mac's audio
   to the remote machine; mute audio in the remote session.
+- 2026-11-30, watches (`skills/watches.py`, schema v3): "watch the price of <place>", "let me know if <thing> changes,
+  check every hour", "watch that" (after a question), "what are you watching", "stop watching <thing>". Daily by
+  default, hourly at most. Each check is one web search; the model copies out the value, and code keeps it only if it is
+  written in the results. A change is said only after a second check an hour later agrees. Three misses in a row are
+  reported once. Stored in the db, so a check that came due while it was off runs once at start. 22 tests, written
+  before the code; full suite 420 passed. Not yet tried live.
+- 2026-11-30, watches to Telegram (`voiceloop/telegram.py`, schema v4): "telegram me if <thing> changes", "watch <thing>
+  and send me a telegram", or "send the <thing> watch to Telegram" for an existing one. Changes (and "couldn't find it
+  3 times") are spoken and also sent to Telegram. The bot token and chat id are read at send time from `telegram_env`
+  (default `data/telegram.env`, chmod 600, git-ignored); never stored, logged or printed. 6 tests written
+  first; full suite 428 passed. Not yet sent live.
+- 2026-11-30, watch frequency changes: "check it weekly instead", "change the <thing> watch to hourly"; asks which one
+  when several match. 7 tests written first; full suite 435 passed.
+- 2026-11-30, watch intervals: "twice a day", "3 times a day", "twice a week", "every other day". Anything about
+  frequency it can't read ("every morning", "less often") gets "How often should I check?" instead of a silent daily
+  default. instructions.md: the model never claims to set or change a watch. 13 tests written first; 448 passed.
+- 2026-11-30, spoken addresses (`speech/spoken.py`): house numbers as people say them ("forty-three forty-four"),
+  street types and directions spelled out (Trl -> Trail, N -> North), state codes as names; ZIP codes are not spoken
+  (text and Telegram keep them). "Michigan, MI." and "OK"/"IN"/"ME" without a ZIP are left alone. 465 tests pass.

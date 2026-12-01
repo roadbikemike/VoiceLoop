@@ -38,6 +38,16 @@ MIGRATIONS = [
         source TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
     CREATE INDEX reminders_state ON reminders(state, due_at);
     """,
+    """
+    CREATE TABLE watches (
+        id TEXT PRIMARY KEY, subject TEXT NOT NULL, every_s INTEGER NOT NULL, value TEXT NOT NULL,
+        candidate TEXT, misses INTEGER NOT NULL DEFAULT 0, next_at REAL NOT NULL, state TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, checked_at TEXT, last_change TEXT);
+    CREATE INDEX watches_state ON watches(state, next_at);
+    """,
+    """
+    ALTER TABLE watches ADD COLUMN telegram INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
 
 

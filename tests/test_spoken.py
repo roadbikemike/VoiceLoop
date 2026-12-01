@@ -174,3 +174,31 @@ def test_unit_letters_without_a_number_are_left_alone(text):
 ])
 def test_abbreviations_are_said_in_full(text, said):
     assert spoken(text) == said
+
+
+# ----- street addresses (2026-11-30, written before the code: "4821" was read "four thousand eight hundred...") -----
+@pytest.mark.parametrize("text,said", [
+    # ZIP codes are not spoken (founder's choice, 2026-11-30, after hearing "four five three three five")
+    ("4821 Juniper Trl, Millbrook, KS 67000", "forty-eight twenty-one Juniper Trail, Millbrook, Kansas"),
+    ("Millbrook, KS 67000-1234, listed today", "Millbrook, Kansas, listed today"),
+    ("It's at 123 Main St.", "It's at one twenty-three Main Street."),
+    ("1005 N Oak Ave", "ten oh five North Oak Avenue"),
+    ("1200 Elm Rd is listed", "twelve hundred Elm Road is listed"),
+    ("2000 Lake Shore Dr", "two thousand Lake Shore Drive"),
+    ("12345 Old Mill Ln", "one twenty-three forty-five Old Mill Lane"),
+    ("105 W 3rd Street", "one oh five West 3rd Street"),
+    ("12 Oak Street", "12 Oak Street"),
+    ("The price on 4821 Juniper Trl., Millbrook is $625,000.",
+     "The price on forty-eight twenty-one Juniper Trail, Millbrook is 625,000 dollars."),
+    ("Denver, CO.", "Denver, Colorado."),
+])
+def test_street_addresses(text, said):
+    assert spoken(text) == said
+
+
+@pytest.mark.parametrize("text", [
+    "St. Louis is nice", "Dr. Smith said 4821 people came", "OK, 300 people came.", "Fine, OK.",
+    "In 2010 Kansas passed it", "Turn left in 300 feet"])
+def test_not_addresses(text):
+    from voiceloop.speech import spoken as mod
+    assert mod.ADDRESS.search(text) is None and mod.STATE_ZIP.search(text) is None

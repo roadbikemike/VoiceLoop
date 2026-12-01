@@ -9,12 +9,13 @@ no key or account. Only the search words leave the Mac. Playback is the front en
 headset front end plays on the Mac speaker; a front end without a player says so. A station that won't start is
 skipped for the next one (measured 2026-11-30: 1 of the top 5 "80s" stations was dead).
 """
+import difflib
 import json
 import re
 import urllib.parse
 import urllib.request
 
-from ..base import Said, Skill, Tool
+from ..base import Notice, Said, Skill, Tool
 
 HOSTS = ("de1.api.radio-browser.info", "de2.api.radio-browser.info", "fi1.api.radio-browser.info")
 AGENT = "VoiceLoop/0.1"
@@ -53,7 +54,9 @@ NOT_RADIO = re.compile(r"\b(game|games|joke|jokes|trivia|video|movie|along)\b")
 # Radio Network - Grateful Dead (MP3)." (an invented station). Any "playing" with nothing started is a claim.
 CLAIM = re.compile(r"\b(playing|i('ve| have) (just )?(put on|started|turned on|queued)|here('s| is) some|"
                    r"tuning in|tuned in|starting)\b", re.I)
-ACTION_CLAIM = re.compile(r"\b(playing|stopping|stopped|skipping|switching|changing|changed|lowering|lowered|"
+# also: the tool call written out as text instead of made (trap 2026-11-30: "radio_control(action='stop')" was said)
+ACTION_CLAIM = re.compile(r"\bradio_(play|control)\b|\b(playing|stopping|stopped|skipping|switching|changing|changed|"
+                          r"loudening|lowering|lowered|"
                           r"raising|raised|quieting|quieter|louder|turning (it |the \w+ )?(up|down)|turned (it |the \w+ )?"
                           r"(up|down)|volume|next (song|station|track))\b", re.I)
 DENIAL = re.compile(r"\b(no|not|nothing|isn'?t|aren'?t|can'?t|cannot|don'?t|didn'?t|won'?t)\b", re.I)
@@ -106,27 +109,60 @@ def display(name):
     """A station name fit to say: no symbols at the ends, no tag lists ("0R - 80s ROCK || Classic Rock, Hard Rock,
     ..." was a real name), and SHOUTED words (5+ letters) in normal case; short ones like NPR stay."""
     name = re.split(r"\s*\|+\s*", name.strip())[0]
+    # bitrates and formats aren't said: "SomaFM Underground 80s (128k MP3)", "Christmas Lounge 256k"
+    name = re.sub(r"\s*[(\[][^)\]]*\b\d+\s?k(bps|bit)?\b[^)\]]*[)\]]|\s+\d+\s?k(bps)?\b|\s*\((mp3|aac\+?|ogg|flac)\)|\s+(mp3|aac\+?|ogg|flac)$",
+                  "", name, flags=re.I)
     if len(name) > 40:
         name = name.split(",")[0]
     name = re.sub(r"\b[A-Z]{5,}\b", lambda m: m.group(0).capitalize(), name)
     return re.sub(r"\s+", " ", re.sub(r"^[^\w]+|[^\w!?)]+$", "", name)).strip()[:60] or "this station"
 
 
+# Listener-supported, ad-free, hand-picked stations with good streams: first when they fit the request.
+CURATED = re.compile(r"^(somafm|soma fm|radio paradise)\b|\b(kexp|jazz24|wfmu|bbc radio)\b", re.I)
+
+
+def quality(s):
+    """Stream bitrate in kbps; unknown (0) counts as an ordinary 128, very high rates count as 320."""
+    return min(int(s.get("bitrate") or 0) or 128, 320)
+
+
+def popularity(s):
+    return int(s.get("votes") or 0) or int(s.get("clickcount") or 0)
+
+
 def rank(stations, terms):
-    """Stations naming every search word first, and among those, names without another decade ("80s" should not
-    start on a "70s 80s 90s" mix); then the most played. Duplicate stream addresses are dropped."""
+    """Curated ad-free stations first (founder 2026-11-30: rank by rating and sound, not this week's clicks); then
+    stations naming every search word, preferring names without another decade ("80s" should not start on a
+    "70s 80s 90s" mix); then the better stream (bitrate, low rates last); then listener votes. The same station
+    listed several times (SomaFM has an entry per bitrate) is kept once, its best stream."""
     def tier(s):
         name = s["name"].lower()
-        if not all(t in name for t in terms):
+        # whole words, digits allowed next to them: "rock" isn't "Indie Pop Rocks", "jazz" is "Jazz24"
+        if not all(re.search(rf"(?<![a-z]){re.escape(t)}(?![a-z])", name) for t in terms):
             return 2
         others = {d + "s" for d in ("50", "60", "70", "80", "90")} - set(terms)
         return 1 if any(re.search(rf"\b{o}\b", name) for o in others) else 0
-    seen, out = set(), []
-    for s in sorted(stations, key=lambda s: (tier(s), -int(s.get("clickcount") or 0))):
-        if s["url"] not in seen:
-            seen.add(s["url"])
+
+    def key(s):
+        # curated is worth one tier: it beats a closer name only from the next tier down ("play jazz" picked
+        # SomaFM Secret Agent, a spy-lounge channel, over Jazz24 when curated simply came first)
+        return (tier(s) - (1 if CURATED.search(s["name"]) else 0), quality(s) < 96, -popularity(s), -quality(s))
+    seen_urls, seen_names, out = set(), set(), []
+    for s in sorted(stations, key=key):
+        same = re.sub(r"\s*[(\[].*$", "", display(s["name"]).lower())  # "SomaFM Groove Salad (128k MP3)"
+        if s["url"] not in seen_urls and same not in seen_names:
+            seen_urls.add(s["url"])
+            seen_names.add(same)
             out.append(s)
     return out
+
+
+def close_enough(query, candidate):
+    """A spelling of the same words, not another genre: every word must be a near match on its own (live check
+    2026-11-30: "polka dubstep" -> "post dubstep" passed a whole-phrase match)."""
+    a, b = query.split(), candidate.split()
+    return len(a) == len(b) and all(difflib.SequenceMatcher(None, x, y).ratio() >= 0.75 for x, y in zip(a, b))
 
 
 class Directory:
@@ -145,12 +181,35 @@ class Directory:
         raise ConnectionError(f"radio directory unreachable: {last}")
 
     def search(self, terms):
-        base = {"hidebroken": "true", "order": "clickcount", "reverse": "true", "limit": "40"}
+        base = {"hidebroken": "true", "order": "votes", "reverse": "true", "limit": "60"}
         rows = self._get("/json/stations/search", {**base, "tagList": ",".join(terms)})
         if not rows:  # no station has all the tags: try the words as a name ("play NPR", "play Heart 80s")
             rows = self._get("/json/stations/search", {**base, "name": " ".join(terms)})
+        return self._rows(rows)
+
+    def suggest(self, query):
+        """The closest known genre tag or station-name phrase to a query that found nothing: "greatful dead" ->
+        "grateful dead" (live 2026-11-30: typed or heard that way; no tag exists, the stations are found by name),
+        "clasical" -> "classical", "metalica" -> "metallica". None if nothing is close."""
+        words, cands = query.split(), set()
+        for w in words:
+            for f in {w, w[:3]}:
+                if len(f) >= 3:
+                    cands |= {t["name"].lower() for t in self._get(f"/json/tags/{urllib.parse.quote(f)}",
+                                                                   {"limit": "500", "hidebroken": "true"})}
+            if len(w) >= 4:  # station names holding the word: their phrases of the same length as the query
+                for r in self._get("/json/stations/search", {"name": w, "hidebroken": "true", "limit": "100"}):
+                    name = re.findall(r"[a-z0-9']+", r.get("name", "").lower())
+                    cands |= {" ".join(name[i:i + len(words)]) for i in range(len(name) - len(words) + 1)}
+        best = [c for c in difflib.get_close_matches(query, sorted(cands - {query}), n=5, cutoff=0.8)
+                if close_enough(query, c)]
+        return best[0] if best else None
+
+    @staticmethod
+    def _rows(rows):
         return [{"name": r.get("name", ""), "url": r.get("url_resolved") or r.get("url", ""),
-                 "tags": r.get("tags", ""), "clickcount": r.get("clickcount", 0)} for r in rows if r.get("url")]
+                 "tags": r.get("tags", ""), "clickcount": r.get("clickcount", 0), "votes": r.get("votes", 0),
+                 "bitrate": r.get("bitrate", 0)} for r in rows if r.get("url")]
 
 
 NOT_FOUND = "I couldn't find a"
@@ -221,6 +280,15 @@ class Radio(Skill):
             self.ctx.log(f"[radio: {e}]")
             return "I can't reach the radio directory right now."
         if not stations:
+            try:
+                near = self.directory.suggest(query)
+                if near:
+                    stations = rank(self.directory.search(query_terms(near)), query_terms(near))
+                    self.ctx.log(f"[radio: nothing for {query!r}; closest is {near!r}: {len(stations)} stations]")
+                    query = near
+            except Exception as e:
+                self.ctx.log(f"[radio: spelling check failed: {e}]")
+        if not stations:
             return f"{NOT_FOUND} {query} station."
         return self._start(source, p, query, stations, 0,
                            f"I found {query[:1].upper() + query[1:]} stations, but none of them would play right now.")
@@ -234,9 +302,27 @@ class Radio(Skill):
                 self.ctx.log(f"[radio: {display(s['name'])} would not play: {str(e)[:80]}]")
                 continue
             self.results[source] = (query, stations, i)
+            if hasattr(p, "on_drop"):
+                p.on_drop = lambda name, src=source: self.dropped(src, name)
             self.ctx.log(f"[radio: playing {display(s['name'])} ({s['url']})]")
             return sentence(f"Playing {display(s['name'])}")
         return none_left  # "something else" with none left: the current station keeps playing
+
+    def dropped(self, source, name):
+        """The player gave up on a station that stopped sending (after one reconnect): move to the next station
+        from the same search and say so, or stop and say so. Free stations drop out; before this the music just
+        went silent."""
+        p = self.player(source)
+        query, stations, i = self.results.get(source, ("", [], -1))
+        reply = self._start(source, p, query, stations, i + 1, "") if p is not None else ""
+        if reply.startswith("Playing"):
+            text = f"{display(name)} stopped. {reply}"
+        else:
+            if p is not None:
+                p.stop()
+            text = f"{display(name)} stopped, and I couldn't find another {query} station that works."
+        self.ctx.log(f"[radio: {text}]")
+        self.ctx.notify(Notice(text, source=source))
 
     # ----- the model's side -----
     def before_llm(self, turn):
@@ -292,6 +378,10 @@ class Radio(Skill):
             # Once a radio tool acted, its own report is the reply (base.Said); matching the model's wording to
             # the station name misfired live ("Grateful Dead Radio" vs "Grateful Dead Radio - WGDR").
             return None
+        intent = parse(turn.text)
+        if intent and intent[0] == "play" and intent[1] and (CLAIM.search(sentence) or ACTION_CLAIM.search(sentence)) \
+                and not DENIAL.search(sentence):  # live: "play some greatful dead" got "I didn't change the music"
+            return f"Sorry, I couldn't find a {intent[1]} station."
         if p is not None and p.playing:
             if ACTION_CLAIM.search(sentence) and not DENIAL.search(sentence):
                 return ("I didn't change the music. Say turn it up, quieter, something else, or stop the music.")

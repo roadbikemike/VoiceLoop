@@ -52,13 +52,18 @@ class Headset:
                 break
             time.sleep(0.5)
         print(f"\n  [{notice.text}]", flush=True)
-        if notice.alarm:
-            for _ in range(2):
-                subprocess.run(["afplay", ALARM])
-        if self.s.speak:
-            sp = Speaker(self.tts, self.output)
-            sp.say(notice.text)
-            sp.wait()
+        was = self.player.ducked
+        self.player.duck(True)  # music down for a timer, reminder or station notice too
+        try:
+            if notice.alarm:
+                for _ in range(2):
+                    subprocess.run(["afplay", ALARM])
+            if self.s.speak:
+                sp = Speaker(self.tts, self.output)
+                sp.say(notice.text)
+                sp.wait()
+        finally:
+            self.player.duck(was)  # back up, unless a conversation still has it down
 
     # ----- listening -----
     def record(self, q, wait_s, not_before=0.0):
