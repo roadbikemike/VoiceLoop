@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from conftest import FakeLLM
+from conftest import FakeLLM, weather_router
 
 from voiceloop.core import Assistant
 from voiceloop.db import DB
@@ -37,8 +37,8 @@ def make(settings, monkeypatch):
     settings.mcp_url, settings.use_tools = "https://search.test/mcp", True
 
     def _make(replies=()):
-        a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies)), log=lambda m: None,
-                      skills=[])
+        a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies), json_reply=weather_router),
+                      log=lambda m: None, skills=[])
         skill = WebSearch(a.ctx)
         a.skills, a.ctx.skills = [skill], {"web_search": skill}
         return a, skill

@@ -45,6 +45,10 @@ def test_ordinary_numbers_are_left_alone(text):
     ("Water boils at 100°C.", "Water boils at 100 degrees Celsius."),
     ("It's -5°F tonight.", "It's -5 degrees Fahrenheit tonight."),
     ("About 72°.", "About 72 degrees."),
+    ("It is 44.5 F outside.", "It is 44.5 degrees Fahrenheit outside."),
+    ("High 40 F, low 28 F.", "High 40 degrees Fahrenheit, low 28 degrees Fahrenheit."),
+    ("It is 44.5F now.", "It is 44.5 degrees Fahrenheit now."),
+    ("Apt 4F is upstairs.", "Apt 4F is upstairs."),
     ("A 90 degree angle.", "A 90 degree angle."),
 ])
 def test_temperature_units_are_said_in_full(text, said):

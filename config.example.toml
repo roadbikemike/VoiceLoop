@@ -11,6 +11,7 @@
 # holiday_country = "US"    # calendar skill: country code for holidays
 # home_city = ""    # e.g. "Portland, Oregon" for "what's the weather?"
 # telegram_env = "data/telegram.env" # watches: private file (chmod 600) with TELEGRAM_BOT_TOKEN= and TELEGRAM_HOME_CHANNEL= lines
+# telegram_inbound = true # answer your own Telegram messages to the bot (needs telegram_env)
 # music_output = "" # radio: part of an output device's name ("" = the Mac's built-in speakers)
 
 # --- skills ---
@@ -36,6 +37,7 @@
 # whisper = "mlx-community/whisper-large-v3-turbo"
 # tts = "kokoro"    # kokoro or say
 # kokoro_voice = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
+# kokoro_speed = 1.0           # 1.0 normal; 1.1-1.2 brisker
 # say_voice = ""    # macOS voice for tts=say, e.g. "Samantha"
 # speak = true
 # first_clause_words = 4    # speak the first clause early if it has this many words (0 = off)

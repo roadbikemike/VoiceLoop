@@ -79,10 +79,13 @@ def test_notice_lowers_the_music_and_restores_it(settings, monkeypatch):  # 2026
     settings.speak = False
     h = headset.Headset(settings, assistant=Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(),
                                                        log=lambda m: None, skills=[]))
+    from voiceloop.chime import RATE, chime
     seen = []
-    monkeypatch.setattr(headset.subprocess, "run", lambda *a, **k: seen.append(h.player.ducked))
-    h.deliver(Notice("Your timer is done.", alarm=True))
-    assert seen == [True, True] and h.player.ducked is False
+    monkeypatch.setattr(h.output, "play", lambda audio, sr, cancel=None: seen.append((h.player.ducked, len(audio), sr)))
+    h.deliver(Notice("Your timer is done.", alarm=True))  # the same chime every front end plays, with the music down
+    assert seen == [(True, len(chime()), RATE)] and h.player.ducked is False
     h.player.duck(True)  # a conversation has it down: stays down after the notice
-    h.deliver(Notice("Reminder.", alarm=True))
-    assert h.player.ducked is True
+    h.deliver(Notice("Reminder.", alarm=True, ring=2))
+    assert h.player.ducked is True and len(seen) == 2
+    h.deliver(Notice("A watch changed."))  # not an alarm: no sound
+    assert len(seen) == 2

@@ -14,6 +14,10 @@ LONG_NUMBER = re.compile(r"(?<![\w$.,])\d{7,}(?![\w])")  # codes, account number
 # 48°F, 48 °F, 48° F, 48 degrees F -> "48 degrees Fahrenheit" (the voice said the letter "F"); a bare F ("an F",
 # "Apt 4F", "F-150") is left alone
 UNITS = {"f": "Fahrenheit", "c": "Celsius"}
+# "44.5 F", "44.5F", "40 F": a capital F or C straight after a number with a space or a decimal point is a temperature
+# ("Apt 4F" has neither, so it is left alone)
+BARE_UNIT = re.compile(r"(?<![\w.-])(\d+\.\d+\s?|\d+ )([FC])"
+                       r"(?=\s*(?:[.,;:!?)]|$|\s(?:and|or|but|outside|inside|now|today|tonight|tomorrow|out|right)\b))")
 DEGREES = re.compile(r"(\d)(?:\s*[°º]\s*([FC])?|(\s*degrees?)\s+([FC]))(?![\w])", re.I)
 
 
@@ -60,6 +64,10 @@ def _degrees(m):
     if word:  # "48 degrees F" / "1 degree C": keep their word, spell the unit
         return f"{n}{word} {UNITS[word_unit.lower()]}"
     return f"{n} degrees" + (f" {UNITS[sign_unit.lower()]}" if sign_unit else "")
+
+
+def _bare_unit(m):
+    return f"{m.group(1).strip()} degrees {UNITS[m.group(2).lower()]}"
 
 
 def digits(s):
@@ -262,6 +270,7 @@ RULES = [
     (ADDRESS, _address),
     (STATE_ZIP, _state),
     (DEGREES, _degrees),
+    (BARE_UNIT, _bare_unit),
     (US_PHONE, _us),
     (INTL_PHONE, _intl),
     (LONG_NUMBER, _long_number),

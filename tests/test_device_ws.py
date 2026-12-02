@@ -249,6 +249,28 @@ def test_timer_rings_on_the_connected_speaker_else_on_the_mac(server, monkeypatc
     assert said_on_mac == [["say", "Your tea is ready."]]
 
 
+def test_an_alarm_sounds_the_chime_then_speaks_and_a_repeat_ring_is_the_chime_alone(server, monkeypatch):
+    """The room speaker gets the same alarm sound as the Mac, then the words on the first ring only (2026-12-01)."""
+    srv = server()
+    played_on_mac = []
+    monkeypatch.setattr(device_ws.subprocess, "run", lambda cmd, **k: played_on_mac.append(cmd))
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await asyncio.to_thread(srv.assistant.notify, Notice("Your pasta timer is done.", source="device:" + MAC,
+                                                             alarm=True, ring=1))
+        first = await collect(ws)
+        await asyncio.to_thread(srv.assistant.notify, Notice("Your pasta timer is done.", source="device:" + MAC,
+                                                             alarm=True, ring=2))
+        return first, await collect(ws)
+    first, repeat = run(srv, scenario)
+    assert kinds(first) == ["tts:start", "audio", "tts:sentence_start", "audio", "tts:stop"]
+    assert kinds(repeat) == ["tts:start", "audio", "tts:stop"] and srv.tts.said == ["Your pasta timer is done."]
+    assert played_on_mac == []
+    srv.assistant.notify(Notice("Your tea is ready.", source="device:" + MAC, alarm=True, ring=2))  # not connected
+    assert len(played_on_mac) == 1 and played_on_mac[0][0] == "afplay"  # the chime, and not the words again
+
+
 def test_segmenter_cuts_by_audio_time_and_echo_check():
     seg = Segmenter(LoudVAD(), silence_s=0.5)
     burst = np.concatenate([speech(0.7), silence(0.6), speech(0.4), silence(0.6)])

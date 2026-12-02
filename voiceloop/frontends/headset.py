@@ -17,6 +17,7 @@ import numpy as np
 import torch
 
 from .. import HERE, config
+from ..chime import RATE as CHIME_RATE, chime, speaks
 from ..core import Assistant
 from ..speech.stt import STT
 from ..speech.tts import TTS
@@ -29,8 +30,8 @@ from .player import RadioPlayer
 SOURCE = "headset"
 VAD_N = 512
 BLUETOOTH_LAG_S = 0.25  # how long after playback ends our own voice can still reach the mic
-CHIME, END_CHIME, ALARM = ("/System/Library/Sounds/Tink.aiff", "/System/Library/Sounds/Bottle.aiff",
-                           "/System/Library/Sounds/Glass.aiff")
+CHIME, END_CHIME = "/System/Library/Sounds/Tink.aiff", "/System/Library/Sounds/Bottle.aiff"
+
 class Headset:
     def __init__(self, settings=None, assistant=None, stt=None, tts=None):
         """assistant/stt/tts: shared with another front end in the same process (device_ws --with-headset);
@@ -55,10 +56,9 @@ class Headset:
         was = self.player.ducked
         self.player.duck(True)  # music down for a timer, reminder or station notice too
         try:
-            if notice.alarm:
-                for _ in range(2):
-                    subprocess.run(["afplay", ALARM])
-            if self.s.speak:
+            if notice.alarm:  # the sound plays even with the voice off
+                self.output.play(chime(), CHIME_RATE)
+            if self.s.speak and speaks(notice):
                 sp = Speaker(self.tts, self.output)
                 sp.say(notice.text)
                 sp.wait()
@@ -141,11 +141,13 @@ class Headset:
         self.wake = WakeWordModel(models=[os.path.join(HERE, "models/wakeword/hey_jarvis.onnx")])
         self.vad = load_silero_vad(onnx=True)
         if self.tts is None:
-            self.tts = TTS(self.s.tts, self.s.kokoro_voice, self.s.say_voice)
+            self.tts = TTS(self.s.tts, self.s.kokoro_voice, self.s.say_voice, self.s.kokoro_speed)
             if self.s.speak:
                 self.tts.warm()
         if not self.shared:
             self.assistant.start()
+            from .telegram_bridge import start as start_telegram
+            start_telegram(self.assistant, log=self.assistant.log)  # your Telegram messages, answered there
 
     def run(self):
         self.load()
@@ -284,6 +286,8 @@ class Headset:
 
 
 def main():
+    from . import stamp
+    stamp.install()  # every console line starts with the time
     if not audio_io.has_input():
         print("No microphone found (connect the headset). Typed chat instead, answers spoken on the speaker; "
               "restart wake.py once the mic is connected.\n", flush=True)

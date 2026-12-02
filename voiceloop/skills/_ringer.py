@@ -3,6 +3,7 @@
 import threading
 
 from ..base import Notice
+from .radio import BARE_STOP
 
 
 class Ringer:
@@ -27,7 +28,16 @@ class Ringer:
                 if r["n"] >= r["rings"]:
                     self.ringing.remove(r)
         for r in due:  # outside the lock: delivering a notice can take seconds (speech)
-            self.ctx.notify(Notice(r["text"](r["n"], r["late"] if r["n"] == 1 else 0), source=r["source"], alarm=True))
+            self.ctx.notify(Notice(r["text"](r["n"], r["late"] if r["n"] == 1 else 0), source=r["source"], alarm=True,
+                                    ring=r["n"]))
+
+    def stop_asked(self, text):
+        """A bare "stop" (or "enough") while something rings silences it. Typed or spoken after the wake word, it is
+        the answer to the alarm, so nothing else answers it. True if it did; False when nothing rings."""
+        if self.ringing and BARE_STOP.fullmatch(text.lower().strip(" .!,?")):
+            self.silence()
+            return True
+        return False
 
     def silence(self, kind=None):
         """Stop ringing (all, or one kind). Returns what was ringing."""

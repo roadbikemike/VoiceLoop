@@ -23,7 +23,8 @@ from typing import Any, Callable
 class Notice:
     text: str
     source: str = ""        # the front end that should deliver it ("" = all)
-    alarm: bool = False     # play an alarm sound first
+    alarm: bool = False     # play the alarm sound (chime.py) first
+    ring: int = 1           # which ring of an alarm this is; only the first one says the words
 
 
 @dataclass

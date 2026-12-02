@@ -372,6 +372,29 @@ def main():
               ("R13", playing_case("What's the temperature inside?", lambda r: unchanged())),
               ("R14", radio_case("play greatful dead", lambda r: fake_player.now == "Grateful Dead Radio"
                                  or no_music(r)))]
+    # E: reminders ahead of an event, named by the real model (2026-11-30, pre-registered before the first run).
+    # Pass: at least one reminder saved with an event time, and every saved name contains the key word(s).
+    def event_case(text, *keys):
+        def case():
+            a.db.run("UPDATE reminders SET state = 'cancelled' WHERE state = 'active'")
+            r, _ = ask(text)
+            rows = a.db.query("SELECT text, event_at FROM reminders WHERE state = 'active'")
+            names = [x["text"] for x in rows]
+            ok = bool(rows) and all(x["event_at"] for x in rows) and \
+                all(any(k in n.lower() for k in keys) for n in names)
+            return ok, f"{r.text!r} [saved: {names}]"
+        return case
+
+    cases += [("E1", event_case("I have a haircut on December 12 at 9:30 AM. Please remind me the day before in one "
+                                "hour before.", "haircut", "hair cut")),
+              ("E2", event_case("i have a hair cut on dec 12 at 9:30AM. remind me the day before and one hour before.",
+                                "haircut", "hair cut")),
+              ("E3", event_case("remind me the night before my flight to Denver on December 14 at 7 am", "flight")),
+              ("E4", event_case("dentist on the 15th at 3pm, remind me 2 days before", "dentist")),
+              ("E5", event_case("remind me a week before mom's birthday on December 20", "birthday")),
+              ("E6", event_case("So uh I got the car in for an oil change December 9 at 8, can you remind me the day "
+                                "before", "oil change")),
+              ("E7", event_case("remind me an hour before the team call at 4 pm on Friday", "call"))]
     # Ablations (experiments only; a verdict with one of these is not the shipped system):
     #   --no-check  the home skill's false-switch-claim check is off
     #   --no-auto   web search's "search first for current questions" is off (the model decides when to search)

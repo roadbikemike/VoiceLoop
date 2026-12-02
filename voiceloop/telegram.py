@@ -33,6 +33,31 @@ def hide(text):
     return TOKEN_RE.sub("<hidden>", str(text))
 
 
+def updates(settings, offset=None, timeout=50):
+    """New messages for the bot (long poll: waits up to `timeout` s). Raises on failure, with the token hidden."""
+    token, _ = read(settings)
+    if not token:
+        raise RuntimeError("telegram is not set up")
+    query = {"timeout": timeout, "allowed_updates": json.dumps(["message", "edited_message"])}
+    if offset is not None:
+        query["offset"] = offset
+    try:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/getUpdates?"
+                                    + urllib.parse.urlencode(query), timeout=timeout + 15) as r:
+            data = json.load(r)
+    except Exception as e:
+        raise RuntimeError(hide(e)) from None
+    if not data.get("ok"):
+        raise RuntimeError(f"telegram refused: {hide(data.get('description', ''))[:100]}")
+    return data.get("result", [])
+
+
+def preview(text, n=80):
+    """One line, cut to n characters, for the console log."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
 def send(settings, text, log=lambda m: None):
     """True if Telegram accepted the message. Errors are logged with the token hidden."""
     token, chat = read(settings)
@@ -46,6 +71,5 @@ def send(settings, text, log=lambda m: None):
     except Exception as e:
         log(f"[telegram failed: {hide(e)[:150]}]")
         return False
-    if not ok:
-        log("[telegram: message refused]")
+    log(f"[telegram sent: {preview(text)}]" if ok else "[telegram: message refused]")
     return ok

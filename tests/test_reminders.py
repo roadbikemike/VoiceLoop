@@ -146,3 +146,33 @@ def test_missed_while_off_is_told_once(rem, ctx):
 def test_saved_in_database(rem, ctx):
     rem.handle("remind me tomorrow to pay rent", source="chat")
     assert [(r["text"], r["source"]) for r in Reminders(ctx).active()] == [("pay rent", "chat")]
+
+
+def test_bare_stop_silences_a_ringing_reminder_and_says_nothing(ctx):
+    from types import SimpleNamespace
+    from voiceloop.skills.reminders import Reminders
+    r = Reminders(ctx)
+    r.ringer.add("x", lambda n, late: "Reminder: check the oven.", "chat", rings=5, repeat_s=30, kind="reminder")
+    turn = SimpleNamespace(text="enough", source="chat", conversation=SimpleNamespace(id=1))
+    assert r.commands(turn) == "" and r.ringer.ringing == []
+
+
+def test_list_groups_reminders_per_appointment(rem):
+    now = rem.now()
+    event = now + dt.timedelta(days=5)
+    for before in (dt.timedelta(days=1), dt.timedelta(hours=1)):
+        rem._insert("reminder", "your haircut", event - before, "test", event=event)
+    r = rem._list()
+    assert r.count("your haircut") == 1 and "reminders at" in r and r.startswith("You have "), r
+    assert "set:" not in r  # one appointment, not two
+
+
+def test_due_reminder_also_goes_to_telegram(rem, monkeypatch):
+    sent = []
+    monkeypatch.setattr("voiceloop.skills.reminders.telegram.configured", lambda s: True)
+    monkeypatch.setattr("voiceloop.skills.reminders.telegram.send", lambda s, m, log=None: sent.append(m))
+    rem._to_telegram("Reminder: call the vet.", "chat")
+    rem._to_telegram("Reminder: call the vet.", "telegram")  # already rings on Telegram
+    import time as _t
+    _t.sleep(0.1)
+    assert sent == ["Reminder: call the vet."]

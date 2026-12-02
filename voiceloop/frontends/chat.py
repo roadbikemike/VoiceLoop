@@ -2,12 +2,14 @@
 
 Run:  .venv/bin/python -m voiceloop.frontends.chat           (add --speak to hear the answers too)
 Type a message and press Enter. Empty line or Ctrl+D quits. "/new" starts a fresh conversation.
-Timers ring here as a printed line (and a terminal bell), and are spoken with --speak.
+Timers ring here as a printed line (and a terminal bell); with --speak they chime and are spoken like on the
+headset. Typing anything silences a ringing alarm.
 wake.py opens this, speaking, when there is no microphone.
 """
 import sys
 
 from .. import config
+from ..chime import RATE as CHIME_RATE, chime, speaks
 from ..core import Assistant
 
 SOURCE = "chat"
@@ -23,7 +25,7 @@ def main(speak=None):
         from ..speech.tts import TTS
         from .audio_io import Output, Speaker
         print("Loading voice...", flush=True)
-        tts, output = TTS(s.tts, s.kokoro_voice, s.say_voice), Output()
+        tts, output = TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed), Output()
         tts.warm()
         voice = lambda: Speaker(tts, output)  # noqa: E731 (a fresh one per answer: "stop" cancels it for good)
 
@@ -36,15 +38,20 @@ def main(speak=None):
             was = player.ducked
             player.duck(True)  # music down while a timer, reminder or station notice is spoken
             try:
-                sp = voice()
-                sp.say(n.text)
-                sp.wait()
+                if n.alarm:
+                    output.play(chime(), CHIME_RATE)  # the same sound as the headset and the room speaker
+                if speaks(n):
+                    sp = voice()
+                    sp.say(n.text)
+                    sp.wait()
             finally:
                 player.duck(was)
     assistant.add_notifier(SOURCE, notify)
     assistant.add_player(SOURCE, player)  # "play 80s music" plays on the Mac speaker
     print(f"Loading {s.model}...", flush=True)
     assistant.start()
+    from .telegram_bridge import start as start_telegram
+    start_telegram(assistant, log=lambda m: print(f"  {m}", flush=True))  # your Telegram messages, answered there
     conv = assistant.conversation(SOURCE)
     print("Ready. Type a message (empty line to quit, /new for a fresh conversation).")
     try:
@@ -75,6 +82,7 @@ def main(speak=None):
                 continue
             finally:
                 player.duck(False)
+                assistant.on_wake(SOURCE)  # anything typed silences a ringing alarm (a bare "stop" already did)
             print(f"\n  ({reply.handled_by}, first word {reply.first_word_s or 0:.2f}s"
                   + (f", tools: {', '.join(reply.tools)}" if reply.tools else "") + ")")
     except KeyboardInterrupt:

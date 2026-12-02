@@ -38,6 +38,7 @@ import numpy as np
 from aiohttp import WSMsgType, web
 
 from .. import config
+from ..chime import chime, speaks, wav_path
 from ..core import Assistant
 from ..speech.opus import Decoder, Encoder
 from .listening import END_RE, STOP_RE, THINK_RE, VAD, not_for_me, strip_wake
@@ -48,7 +49,6 @@ UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
 LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
-ALARM = "/System/Library/Sounds/Glass.aiff"
 
 
 def token_for(secret, device_id):
@@ -212,15 +212,16 @@ class DeviceServer:
         session = self.sessions.get(did)
         if session and self.loop:
             try:
-                asyncio.run_coroutine_threadsafe(session.say(notice.text), self.loop).result(timeout=120)
+                asyncio.run_coroutine_threadsafe(session.say(notice.text, alarm=notice.alarm, speak=speaks(notice)),
+                                                 self.loop).result(timeout=120)
                 return
             except Exception as e:
                 self.log(f"[device {did}: could not say the notice ({e})]")
         self.log(f"[device {did} is not connected; saying it on the Mac: {notice.text}]")
         if notice.alarm:
-            for _ in range(2):
-                subprocess.run(["afplay", ALARM])
-        subprocess.run(["say", notice.text])
+            subprocess.run(["afplay", wav_path()])
+        if speaks(notice):
+            subprocess.run(["say", notice.text])
 
 
 class DeviceSession:
@@ -386,8 +387,9 @@ class DeviceSession:
             self.srv.assistant.record(reply, stt_s=stt_s, to_audio_s=to_audio,
                                       interrupted_by="talking over" if interrupted else None)
 
-    async def say(self, text):
-        """Speak something unprompted (a timer ringing) once any answer has finished."""
+    async def say(self, text, alarm=False, speak=True):
+        """Say something unprompted (a timer ringing) once any answer has finished: the alarm sound first if it is
+        an alarm (the same one as on the Mac), then the words unless this is a repeat ring."""
         while self.answering():
             await asyncio.sleep(0.2)
         q = asyncio.Queue()
@@ -396,7 +398,10 @@ class DeviceSession:
         stop = self.stop_ev = asyncio.Event()
         self.answer = asyncio.current_task()
         await self.send_json({"type": "tts", "state": "start"})
-        await self._stream(q, stop)
+        if alarm:
+            await self._send(chime(DOWN_RATE), stop)
+        if speak and not stop.is_set():
+            await self._stream(q, stop)
         await self.send_json({"type": "tts", "state": "stop"})
         self.deadline = max(self.deadline, self.play_until + self.srv.s.followup_s)
 
@@ -435,17 +440,27 @@ class DeviceSession:
                 text, pcm = item
                 self.said.append(text)
                 await self.send_json({"type": "tts", "state": "sentence_start", "text": text})
-                for frame in self.enc.frames(pcm):
-                    wait = self.play_until - LEAD_S - time.time()
-                    if wait > 0 and await until(asyncio.sleep(wait, True), stop) is None:
-                        return first
-                    if stop.is_set() or self.ws.closed:
-                        return first
-                    await self.ws.send_bytes(frame)
-                    first = first or time.time()
-                    self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
+                sent, finished = await self._send(pcm, stop)
+                first = first or sent
+                if not finished:
+                    return first
         finally:
             maker.cancel()
+
+    async def _send(self, pcm, stop):
+        """Audio -> Opus frames to the speaker, paced to playback. Returns (when the first frame went out or None,
+        whether all of it was sent)."""
+        first = None
+        for frame in self.enc.frames(pcm):
+            wait = self.play_until - LEAD_S - time.time()
+            if wait > 0 and await until(asyncio.sleep(wait, True), stop) is None:
+                return first, False
+            if stop.is_set() or self.ws.closed:
+                return first, False
+            await self.ws.send_bytes(frame)
+            first = first or time.time()
+            self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
+        return first, True
 
 
 async def until(aw, stop):
@@ -469,7 +484,7 @@ def main():
               "device_ids in config.toml and restart.", flush=True)
     assistant = Assistant(s, log=lambda m: print(f"  {m}", flush=True))
     print("Loading (Whisper, voice, LLM)...", flush=True)
-    stt, tts = STT(s.whisper), TTS(s.tts, s.kokoro_voice, s.say_voice)
+    stt, tts = STT(s.whisper), TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed)
     stt.warm()
     tts.warm()
     server = DeviceServer(s, assistant, stt, tts)

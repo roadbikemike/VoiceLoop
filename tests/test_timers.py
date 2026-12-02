@@ -104,3 +104,13 @@ def test_cancel_while_ringing_silences(tm, ctx):
 
 def test_too_long(tm):
     assert "24 hours" in tm.handle("set a timer for 30 hours")
+
+
+def test_bare_stop_silences_a_ringing_timer_and_says_nothing(ctx):
+    """2026-12-01: typed "stop" silenced the alarm, then went on to the model, which said "I can't stop timers"."""
+    from types import SimpleNamespace
+    t = Timers(ctx)
+    t.ringer.add("x", lambda n, late: "Your timer is done.", "chat", rings=3, repeat_s=30, kind="timer")
+    turn = SimpleNamespace(text="Stop.", source="chat", conversation=SimpleNamespace(id=1))
+    assert t.commands(turn) == "" and t.ringer.ringing == []
+    assert t.commands(turn) is None  # nothing rings now: a bare stop is not for the timers

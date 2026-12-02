@@ -158,7 +158,7 @@ def test_tools(setup):
     assert r._tool_play("Jazz") == "Playing Jazz24."
     assert r._tool_control("louder") == "Louder." and player.level == pytest.approx(0.65)
     assert r._tool_control("what") == "This is Jazz24."
-    assert r._tool_control("stop") == "Okay, music off."
+    assert r._tool_control("stop") == "" and not player.playing  # silent: no words
     assert r._tool_control("louder") == "Nothing is playing, so there was nothing to change."
 
 
@@ -192,7 +192,7 @@ def test_next_stop_what(setup):
     assert r.commands(T("What's playing?")) == "This is Heart 80s."
     assert r.commands(T("something else")) == "Playing 80s Drive."  # next in the same search, not the one playing
     assert r.commands(T("turn it up")) == "Louder."
-    assert r.commands(T("Stop the music.")) == "Okay, music off."
+    assert r.commands(T("Stop the music.")) == ""  # stopping is silent
     assert not player.playing
 
 
@@ -207,7 +207,7 @@ def test_only_when_playing(setup):
 def test_bare_stop_stops_music(setup):
     r, player = setup
     r.commands(T("play jazz"))
-    assert r.commands(T("Stop.")) == "Okay, music off."
+    assert r.commands(T("Stop.")) == "" and not player.playing
 
 
 def test_station_names_cleaned(setup):

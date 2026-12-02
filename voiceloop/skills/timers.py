@@ -125,6 +125,9 @@ class Timers(Skill):
 
     # ----- commands -----
     def commands(self, turn):
+        if self.ringer.stop_asked(turn.text):
+            self.ctx.log("(timer alarm silenced)")
+            return ""  # silence is the answer, like stopping the music
         return self.handle(turn.text, turn.source)
 
     def handle(self, text, source=""):

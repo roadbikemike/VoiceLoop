@@ -14,8 +14,8 @@ from .. import HERE
 from .spoken import spoken
 
 class TTS:
-    def __init__(self, engine="kokoro", voice="af_heart", say_voice=""):
-        self.engine, self.voice, self.say_voice = engine, voice, say_voice
+    def __init__(self, engine="kokoro", voice="af_heart", say_voice="", speed=1.0):
+        self.engine, self.voice, self.say_voice, self.speed = engine, voice, say_voice, speed
         self._kokoro = None
         self.lock = threading.Lock()  # one voice at a time (shared by the headset and room devices)
 
@@ -31,7 +31,8 @@ class TTS:
         if self.engine == "say":
             return self._say(text)
         with self.lock:
-            audio, sr = self._model().create(text, voice=self.voice, speed=1.0, lang="en-us")
+            audio, sr = self._model().create(text, voice=self.voice, speed=self.speed,
+                                         lang="en-gb" if self.voice.startswith("b") else "en-us")
         return np.asarray(audio, np.float32), sr
 
     def _say(self, text):

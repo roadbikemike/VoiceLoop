@@ -258,7 +258,8 @@ class Radio(Skill):
             return "Nothing's playing right now." if (kind == "stop" and arg is None) else None
         if kind == "stop":
             p.stop()
-            return "Okay, music off."
+            self.ctx.log("[radio: stopped]")
+            return ""  # the silence is the answer: no "okay, music off" spoken over nothing
         if kind in ("louder", "quieter"):
             before = p.level
             after = p.volume(0.15 if kind == "louder" else -0.15)
@@ -357,7 +358,7 @@ class Radio(Skill):
 
     def _tool_control(self, action=""):
         reply = self.control(self.source, action)
-        return Said(reply) if reply else "Nothing is playing, so there was nothing to change."
+        return Said(reply) if reply is not None else "Nothing is playing, so there was nothing to change."
 
     def prompt(self):
         """What's playing, so the model doesn't say "say play some music" over the music (live 2026-11-30)."""

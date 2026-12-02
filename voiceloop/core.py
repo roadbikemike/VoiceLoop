@@ -279,7 +279,7 @@ class Assistant:
         # A sentence a check flags is held (with everything after it) until the model's answer for this round is
         # complete and its tools have run: "Playing Dance FM." followed by the radio_play call in the same answer
         # is true once the tool has run (trap 2026-11-30: it was replaced before the tool ran).
-        held = []
+        held, why = [], []
 
         def flagged(sentence):
             for s in self.skills:
@@ -311,6 +311,7 @@ class Assistant:
                 f = flagged(sentence)
                 if f and retry:
                     self.log(f"[{f[0].name}: held {sentence!r}; asking the model to use its tool]")
+                    why[:] = [getattr(f[0], "retry_note", RETRY)]
                     return sentence
                 if f:
                     s, fixed = f
@@ -384,7 +385,7 @@ class Assistant:
                     speak(sentence)
                 draft = settle(retry=not retried and bool(specs))
                 if draft:  # it said it did something but called no tool: one more try, with the tools
-                    retried, retry_note = True, RETRY.format(draft=draft)
+                    retried, retry_note = True, (why[0] if why else RETRY).format(draft=draft)
                     if on_text:
                         on_text(" [retrying]\n")
                     continue

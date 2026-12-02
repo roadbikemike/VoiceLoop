@@ -48,6 +48,12 @@ MIGRATIONS = [
     """
     ALTER TABLE watches ADD COLUMN telegram INTEGER NOT NULL DEFAULT 0;
     """,
+    """
+    ALTER TABLE reminders ADD COLUMN event_at REAL;
+    """,
+    """
+    ALTER TABLE watches ADD COLUMN sources TEXT;
+    """,
 ]
 
 

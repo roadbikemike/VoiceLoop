@@ -30,7 +30,7 @@ ASKS_TO_ACT = re.compile(r"^\W*(can|could|would|will) you\b|\bplease\b", re.I)
 # "don't turn off the lights", "never switch on the porch light": never a command
 NEGATED = re.compile(r"\b(don'?t|do not|never|doesn'?t|does not|shouldn'?t|should not|no need to)\b", re.I)
 # words that say the question is about the house even without a device name
-HOME_WORDS = re.compile(r"\b(sensors?|motion|movement|moving|humid|humidity|temperature|"
+HOME_WORDS = re.compile(r"\b(sensors?|motion|movement|moving|humid|humidity|temperature|temp|temps|pressure|barometer|"
                         r"inside|indoors|in the house|at home|devices?|switch(es)?|lights?|lamps?|porch|yard|garage|"
                         r"door|doors|window|windows|record(ing)?|camera)\b", re.I)
 FORECAST_RE = re.compile(r"\b(forecast|tomorrow|tonight|week|weekend|rain|snow|wind|storm|weather)\b", re.I)

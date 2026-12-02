@@ -19,7 +19,8 @@ class Settings:
     holiday_country: str = "US"       # calendar skill: country code for holidays
     home_city: str = ""               # e.g. "Portland, Oregon" for "what's the weather?"
     telegram_env: str = os.path.join(HERE, "data", "telegram.env")  # watches: TELEGRAM_BOT_TOKEN, TELEGRAM_HOME_CHANNEL
-    music_output: str = ""          # radio: part of an output device's name ("" = the Mac's built-in speakers)
+    telegram_inbound: bool = True     # answer messages sent to the bot from the owner's chat
+    music_output: str = ""        # radio: part of an output device's name ("" = the Mac's built-in speakers)
     # skills
     use_tools: bool = True            # internet lookups
     mcp_url: str = "https://search.parallel.ai/mcp"  # free keyless web search MCP; "" = off
@@ -41,6 +42,7 @@ class Settings:
     whisper: str = "mlx-community/whisper-large-v3-turbo"
     tts: str = "kokoro"               # kokoro or say
     kokoro_voice: str = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
+    kokoro_speed: float = 1.0         # 1.0 normal; 1.1-1.2 brisker
     say_voice: str = ""               # macOS voice for tts=say, e.g. "Samantha"
     speak: bool = True
     first_clause_words: int = 4       # speak the first clause early if it has this many words (0 = off)
@@ -59,7 +61,7 @@ class Settings:
 
 
 ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
-       "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice",
+       "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice", "KOKORO_SPEED": "kokoro_speed",
        "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
        "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}

@@ -67,9 +67,21 @@ class FakeLLM:
         pass
 
 
+def weather_router(prompt):  # decides weather and web, as the model does
+    """Stand-in for the model's decision in tests: a message mentioning weather or temperature, or a follow-up
+    after a forecast, needs the weather. (The real decision is the model's: tools/weather_router_test.py.)"""
+    last = prompt.rsplit("Last message from the user:", 1)[1].lower()
+    after_forecast = "assistant:" in prompt.split("Last message from the user:")[0] and "sunny" in prompt.lower()
+    needs = any(w in last for w in ("weather", "temperature", "forecast")) or (after_forecast and "tomorrow" in last)
+    web = any(w in last for w in ("who won", "latest", "headlines", "score of"))
+    return {"needs_weather": needs, "days": 2 if "tomorrow" in last else 1,
+            "place": "Chicago" if "chicago" in last else "", "needs_web": web}
+
+
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(db_path=str(tmp_path / "test.db"), mcp_url="")
+    # telegram_env: never the real bot in tests (a test must not message the owner)
+    return Settings(db_path=str(tmp_path / "test.db"), mcp_url="", telegram_env=str(tmp_path / "no-telegram.env"))
 
 
 @pytest.fixture

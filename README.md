@@ -251,3 +251,19 @@ leave free-form questions to the model. A skill that needs stored data gets a ta
 - 2026-11-30, spoken addresses (`speech/spoken.py`): house numbers as people say them ("forty-three forty-four"),
   street types and directions spelled out (Trl -> Trail, N -> North), state codes as names; ZIP codes are not spoken
   (text and Telegram keep them). "Michigan, MI." and "OK"/"IN"/"ME" without a ZIP are left alone. 465 tests pass.
+- 2026-11-30, reminders ahead of an event (`skills/reminders.py`, schema v5 `event_at`): "remind me the day before my
+  haircut on Friday at 2" (9 AM the day before), "an hour before", "2 days before at 6 pm", "the night before" (7 PM),
+  "the day before and an hour before" (two reminders), "I have a haircut Friday at 2, remind me an hour before". Rings
+  as "Reminder: your haircut at 2 PM tomorrow." Asks "When is your haircut?" if the event time is missing; refuses a
+  time already past. Calendar dates added for all reminders: "December 10", "Dec 10th", "the 5th". 29 tests first.
+- 2026-11-30, Telegram both ways (`frontends/telegram_bridge.py`): starts with chat or the headset (same process, one
+  database). Only the owner's chat is answered; others ignored and logged without text. Reminders/timers/watches set
+  from Telegram ring in Telegram. Messages over an hour old are skipped with one note; /new starts a fresh
+  conversation; a new conversation after 30 idle minutes. `telegram_inbound = false` turns it off. Tests never use the
+  real bot file (conftest). 18 tests first; full suite 514 passed. Not yet tried live.
+- 2026-11-30, reminders ahead of an event, the event named by the model: the pattern-based naming failed live twice
+  (the event in its own sentence; speech-to-text heard "and" as "in"). Now times stay in code; the model only names
+  the event ("your haircut"), and code keeps the name only if its words were said (generic words like
+  "appointment" allowed); otherwise "your event". Plain reminders don't ask the model. Trap E1-E7 (pre-registered:
+  saved with an event time, name has the key word): first run 15/21 (the check refused "your dentist appointment"
+  and "your car's oil change"); after allowing generic words and possessives, 21/21. Unit tests 526 passed.

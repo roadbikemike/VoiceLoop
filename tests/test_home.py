@@ -3,7 +3,7 @@ Assistant confirms. Uses a fake Home Assistant; tests/test_live.py has nothing f
 import json
 
 import pytest
-from conftest import FakeLLM
+from conftest import FakeLLM, weather_router
 
 from voiceloop.core import Assistant, Turn
 from voiceloop.db import DB
@@ -149,6 +149,7 @@ def test_home_sensor_beats_weather_lookup(make, monkeypatch):
     monkeypatch.setattr(weather, "get_weather", lambda location, days=1: fetched.append(location) or "Sunny, 60F.")
     a.settings.home_city, a.settings.use_tools = "Portland", True
     a.skills.append(weather.Weather(a.ctx))
+    a.ctx.llm.json_reply = weather_router
     assert ask(a, "What's the temperature outside?").tools == ["home_state"] and fetched == []
     assert ask(a, "What's the weather like?").tools == ["get_weather"] and fetched == ["Portland"]
 
@@ -247,6 +248,7 @@ def test_temperature_somewhere_else_goes_to_weather(make, monkeypatch):
     monkeypatch.setattr(weather, "get_weather", lambda location, days=1: fetched.append(location) or "Sunny, 60F.")
     a.settings.home_city, a.settings.use_tools = "Portland, Oregon", True
     a.skills.append(weather.Weather(a.ctx))
+    a.ctx.llm.json_reply = weather_router
     assert ask(a, "What's the temperature in Chicago?").tools == ["get_weather"] and fetched == ["Chicago"]
     assert ask(a, "What's the temperature in Portland?").tools == ["home_state"]
 
@@ -261,6 +263,9 @@ def test_home_questions_are_never_sent_to_web_search(make, monkeypatch):
     a.settings.use_tools = True
     a.skills.append(WebSearch(a.ctx))
     assert ask(a, "Is the patio motion on right now?").tools == ["home_state"] and looked == []
+    for phrase in ("what is the temp right now", "what's the pressure right now", "how humid is it right now"):
+        assert ask(a, phrase).tools == ["home_state"], phrase  # the home's sensors first, never the internet
+    assert looked == []
 
 
 def test_home_assistant_down_still_gets_weather_and_backs_off(make, monkeypatch):
@@ -276,6 +281,7 @@ def test_home_assistant_down_still_gets_weather_and_backs_off(make, monkeypatch)
     monkeypatch.setattr(weather, "get_weather", lambda location, days=1: "Sunny, 60F.")
     a.settings.home_city, a.settings.use_tools = "Portland", True
     a.skills.append(weather.Weather(a.ctx))
+    a.ctx.llm.json_reply = weather_router
     assert ask(a, "What's the temperature outside?").tools == ["home_unavailable", "get_weather"]
     assert ask(a, "Is the garage window open?").tools == ["home_unavailable"]
     assert ask(a, "Turn on the kitchen lights.").text.startswith("I can't reach Home Assistant")

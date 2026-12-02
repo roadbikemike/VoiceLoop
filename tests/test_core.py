@@ -3,7 +3,7 @@ import threading
 
 import pytest
 
-from conftest import FakeLLM, wait_for
+from conftest import FakeLLM, wait_for, weather_router
 from voiceloop.base import Notice, Skill, Tool
 from voiceloop.core import Assistant, SentenceSplitter, fit_history
 from voiceloop.db import DB
@@ -116,7 +116,7 @@ def test_notices_go_to_the_right_front_end(make):
 
 def test_real_skills_load(settings):
     a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None)
-    assert [s.name for s in a.skills] == ["timers", "reminders", "radio", "memory", "calendar", "weather"]  # web search off: mcp_url ""
+    assert [s.name for s in a.skills] == ["timers", "reminders", "radio", "memory", "calendar", "weather", "grounding"]  # web search off: mcp_url ""
     r = a.handle("set a timer for 5 minutes", a.conversation("chat"))
     assert r.handled_by == "command:timers"
 
@@ -180,27 +180,6 @@ def test_fit_history_drops_old_results_and_turns():
     assert sum(m["role"] == "user" for m in out) <= 10
 
 
-@pytest.mark.parametrize("text,home,want", [
-    ("What's the weather in Portland, Oregon today?", "", ("Portland, Oregon", 1)),
-    ("Will it rain in Denver tomorrow?", "", ("Denver", 2)),
-    ("What's the forecast for this week?", "Portland, Oregon", ("Portland, Oregon", 7)),
-    ("What's the weather like?", "", None),            # no place known: the model asks
-    ("Who won the game in Boston?", "", None),         # not about weather
-])
-def test_weather_request(text, home, want):
-    from voiceloop.skills.weather import weather_request
-    assert weather_request(text, home) == want
-
-
-def test_weather_followup_only_after_a_forecast():
-    from voiceloop.skills.weather import weather_request
-    assert weather_request("How about tomorrow?", "Portland", followup=True) == ("Portland", 2)
-    assert weather_request("And in Chicago?", "Portland", followup=True) == ("Chicago", 1)
-    assert weather_request("what about this weekend", "Portland", followup=True) == ("Portland", 7)
-    assert weather_request("How about tomorrow?", "Portland") is None             # no forecast before it
-    assert weather_request("How about tomorrow at the zoo with Sam?", "Portland", followup=True) is None
-
-
 def test_weather_followup_fetches_forecast_not_search(make, monkeypatch):
     # Seen 2026-11-28: "How about tomorrow?" after a forecast went to web search (slow, and luckily right).
     from voiceloop.skills import weather, web_search
@@ -209,6 +188,7 @@ def test_weather_followup_fetches_forecast_not_search(make, monkeypatch):
     a, llm = make(["It is sunny.", "Sunny tomorrow too.", "Okay."],
                   skills=lambda ctx: [weather.Weather(ctx), web_search.WebSearch(ctx)])
     a.settings.home_city, a.settings.use_tools = "Portland", True
+    llm.json_reply = weather_router
     conv = a.conversation("chat")
     a.handle("What's the weather?", conv)
     r = a.handle("How about tomorrow?", conv)

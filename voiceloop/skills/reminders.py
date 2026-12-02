@@ -19,6 +19,7 @@ import uuid
 
 from ..base import Skill
 from ..db import now_text
+from .. import telegram
 from ._ringer import Ringer
 from .timers import UNIT, parse_duration, words_to_digits
 
@@ -30,6 +31,35 @@ RELATIVE = re.compile(rf"\b(?:in|for)\s+((?:an?|half|\d+(?:\.\d+)?)\b.{{0,30}}{U
 DAY_WORDS = re.compile(r"\b(?:on\s+|next\s+|this\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b|"
                        r"\b(tomorrow|today|tonight)\b(?:\s+(morning|afternoon|evening|night))?|"
                        r"\bthis\s+(morning|afternoon|evening)\b|\b(?:in the\s+)?(morning|afternoon|evening)\b")
+MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+DATE = re.compile(r"\b(?:on\s+)?(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+                  r"sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b|"
+                  r"the\s+(\d{1,2})(?:st|nd|rd|th)\b)")
+# "the day before", "an hour before", "2 days before at 6 pm": when to remind, counted back from the event
+BEFORE = re.compile(rf"\b(?:the\s+(day|night|morning|week)|(an?|half an?|\d+(?:\.\d+)?)\s+(minute|hour|day|week)s?)"
+                    rf"\s+before\b(?:\s+at\s+(\d{{1,2}})(?::(\d{{2}}))?\s*{AMPM}?)?")
+BEFORE_DAYS = {"day": (1, 9), "night": (1, 19), "morning": (1, 8), "week": (7, 9)}  # days back, default hour
+UNIT_S = {"minute": 60, "hour": 3600, "day": 86400, "week": 7 * 86400}
+EVENT_PROMPT = ("The user asked to be reminded ahead of an event. Name the event in a few words, as the assistant would "
+                "say it back: \"my haircut\" becomes \"your haircut\", \"I have a dentist appointment\" becomes \"your "
+                "dentist appointment\", \"mom's birthday\" stays \"mom's birthday\". Only the event: no dates, times or "
+                "how long before. The text comes from speech-to-text and may mishear small words.\n\n"
+                "They said: {said}")
+EVENT_SCHEMA = {"type": "object", "properties": {"what": {"type": "string"}}, "required": ["what"]}
+SMALL = {"a", "an", "the", "your", "my", "our", "of", "for", "to", "at", "on", "with"}
+GENERIC = {"appointment", "meeting", "event", "trip", "visit", "reservation"}  # may be added to a named thing
+
+
+def named_in(what, said):
+    """The event's name uses what was said: every real word was said ('hair cut' = 'haircut', "car's" = 'car'),
+    apart from generic words like 'appointment', and at least one word was said."""
+    def words(s):
+        return [re.sub(r"'s$", "", w) for w in re.findall(r"[a-z0-9']+", s.lower())]
+    s = said.lower()
+    heard, joined = set(words(s)), re.sub(r"[^a-z0-9]", "", s)
+    named = [w for w in words(what) if w not in SMALL]
+    said_ones = [w for w in named if w in heard or w in joined]
+    return bool(said_ones) and all(w in said_ones or w in GENERIC for w in named)
 DEFAULT_HOUR = 9           # "remind me tomorrow to ..." with no time
 REMINDER_RINGS, REMINDER_REPEAT_S = 2, 60
 ALARM_RINGS, ALARM_REPEAT_S = 5, 30
@@ -75,6 +105,11 @@ def parse_when(text, now, alarm=False):
             part = part or this_part or bare_part
             if this_part:
                 day = now.date()
+    m = DATE.search(t)
+    if m:
+        day = calendar_day(m, now.date())
+        if day is None:
+            return None
 
     m = CLOCK_PREP.search(t) or CLOCK_AMPM.search(t)
     if m:
@@ -112,12 +147,56 @@ def parse_when(text, now, alarm=False):
     return options[-1] + dt.timedelta(days=1)  # e.g. "today at 9" said at 10: tomorrow
 
 
+def calendar_day(m, today):
+    """'December 10' / 'the 5th': the next such date, today included. None if there's no such date."""
+    month_word, day_n, nth = m.groups()
+    try:
+        if month_word:
+            month = MONTH_NAMES.index(month_word[:3]) + 1
+            d = dt.date(today.year, month, int(day_n))
+            return d if d >= today else d.replace(year=today.year + 1)
+        d = today.replace(day=int(nth))
+        if d >= today:
+            return d
+        nxt = (today.replace(day=1) + dt.timedelta(days=32)).replace(day=1)
+        return nxt.replace(day=int(nth))
+    except ValueError:
+        return None
+
+
+def clock_hour(hour, minute, ap):
+    """'at 6' after a day: 7-11 morning, else afternoon (as reminders read it); with am/pm as said."""
+    if ap:
+        return hour % 12 + (12 if ap[0] == "p" else 0), minute
+    if hour >= 13 or hour == 12:
+        return hour, minute
+    return (hour, minute) if 7 <= hour <= 11 else (hour + 12, minute)
+
+
+def before_times(event, matches):
+    """When to remind for each 'the day before' / 'an hour before' phrase, counted back from `event`."""
+    out = []
+    for m in matches:
+        named, amount, unit, hour, minute, ap = m.groups()
+        if named or unit in ("day", "week"):
+            days, default = BEFORE_DAYS[named] if named else (None, DEFAULT_HOUR)
+            if not named:
+                n = 0.5 if amount.startswith("half") else 1 if amount in ("a", "an") else float(amount)
+                days = int(n * (7 if unit == "week" else 1))
+            h, mi = clock_hour(int(hour), int(minute or 0), ap) if hour else (default, 0)
+            out.append(dt.datetime.combine(event.date() - dt.timedelta(days=days), dt.time(h, mi)))
+        else:
+            n = 0.5 if amount.startswith("half") else 1 if amount in ("a", "an") else float(amount)
+            out.append(event - dt.timedelta(seconds=n * UNIT_S[unit]))
+    return sorted(out)
+
+
 def what_to_remind(text):
     """The thing to be reminded of, in the second person: "remind me at 3 to call my mom" -> "call your mom"."""
     t = clean(text)
     m = re.search(r"\bremind me\b(.*)|\breminder\b(.*)", t)
     rest = (m.group(1) if m.group(1) is not None else m.group(2)) if m else t
-    for pat in (RELATIVE, CLOCK_PREP, CLOCK_AMPM, DAY_WORDS):
+    for pat in (DATE, RELATIVE, CLOCK_PREP, CLOCK_AMPM, DAY_WORDS):
         rest = pat.sub(" ", rest)
     rest = re.sub(r"\s+", " ", rest).strip(" ,.?!")
     rest = re.sub(r"^(?:(?:please|again|also)\s+)*(?:to|that|about|of|for)\s+", "", rest)
@@ -145,6 +224,7 @@ class Reminders(Skill):
         self.lock = threading.RLock()
         self.ringer = Ringer(ctx)
         self.pending = {}  # conversation id -> text still waiting for a time
+        self.pending_event = {}  # conversation id -> "remind me the day before my haircut" waiting for the event time
 
     def now(self):
         return dt.datetime.fromtimestamp(self.ctx.clock())
@@ -167,6 +247,13 @@ class Reminders(Skill):
                         return (f"Your {when} alarm went off while I wasn't running." if late > 60
                                 else f"It's {when}. This is your alarm.")
                     rings, repeat = (1, 0) if late > 60 else (ALARM_RINGS, ALARM_REPEAT_S)
+                elif r.get("event_at"):
+                    def text(n, late, what=r["text"], event=dt.datetime.fromtimestamp(r["event_at"])):
+                        at = say_time(event, dt.datetime.fromtimestamp(self.ctx.clock()))
+                        if late > 60:
+                            return f"While I wasn't running, you had a reminder: {what} at {at}."
+                        return f"Reminder: {what} at {at}."
+                    rings, repeat = (1, 0) if late > 60 else (REMINDER_RINGS, REMINDER_REPEAT_S)
                 else:
                     def text(n, late, what=r["text"], when=when):
                         if late > 60:
@@ -174,7 +261,16 @@ class Reminders(Skill):
                         return f"Reminder: {what}." if what else f"This is your {when} reminder."
                     rings, repeat = (1, 0) if late > 60 else (REMINDER_RINGS, REMINDER_REPEAT_S)
                 self.ringer.add(r["id"], text, r["source"], rings, repeat, late=late, kind=r["kind"])
+                self._to_telegram(text(1, late), r["source"])
         self.ringer.tick()
+
+    def _to_telegram(self, message, source):
+        """Every reminder and alarm also goes to Telegram, once, wherever it was set (one set from Telegram already
+        rings there). Sent on a thread: it is a network call."""
+        if source == "telegram" or not telegram.configured(self.ctx.settings):
+            return
+        threading.Thread(target=telegram.send, args=(self.ctx.settings, message), kwargs={"log": self.ctx.log},
+                         daemon=True).start()
 
     def start(self):
         def loop():
@@ -192,12 +288,18 @@ class Reminders(Skill):
 
     # ----- commands -----
     def commands(self, turn):
+        if self.ringer.stop_asked(turn.text):
+            self.ctx.log("(reminder/alarm silenced)")
+            return ""
         conv_id = getattr(turn.conversation, "id", None)
         return self.handle(turn.text, turn.source, conv_id)
 
     def handle(self, text, source="", conv_id=None):
         t = text.lower()
         pending = self.pending.pop(conv_id, None) if conv_id is not None else None
+        event_text = self.pending_event.pop(conv_id, None) if conv_id is not None else None
+        if event_text and parse_when(text, self.now()):  # the answer to "When is your haircut?"
+            return self.handle(f"{event_text} {text}", source)
         if re.fullmatch(r"\W*snooze\W*|.*\bsnooze\b.*\balarm\b.*", t):
             return self._snooze(source)
         if CANCEL.search(t):
@@ -209,6 +311,8 @@ class Reminders(Skill):
             if not when:
                 return "What time should I set the alarm for?"
             return self._add("alarm", "", when, source)
+        if SET_REMINDER.search(t) and BEFORE.search(clean(text)):
+            return self._before(text, source, conv_id)
         if SET_REMINDER.search(t):
             what = what_to_remind(text)
             when = parse_when(text, self.now())
@@ -223,12 +327,55 @@ class Reminders(Skill):
                 return self._add("reminder", pending, when, source)
         return None
 
+    def _before(self, text, source, conv_id):
+        """'remind me the day before my haircut on Friday at 2': reminders counted back from the event."""
+        c, now = clean(text), self.now()
+        matches = list(BEFORE.finditer(c))
+        rest = c
+        for m in reversed(matches):
+            rest = rest[:m.start()] + " " + rest[m.end():]
+        # Left between the "before" phrases: "and", or "in" when speech-to-text mishears "and". Filler, not the event.
+        what = self._name_event(text)
+        event = parse_when(rest, now)
+        if event is None:
+            if conv_id is not None:
+                self.pending_event[conv_id] = text
+            return f"When is {what or 'it'}?"
+        times = [d for d in before_times(event, matches) if d > now]
+        if not times:
+            return f"That time has already passed. {(what or 'It')[0].upper()}{(what or 'it')[1:]} is at " \
+                   f"{say_time(event, now)}."
+        if event - now > dt.timedelta(days=366):
+            return "I can only set reminders up to a year ahead."
+        for d in times:
+            self._insert("reminder", what, d, source, event)
+        return (f"Okay, I'll remind you at {' and '.join(say_time(d, now) for d in times)} about {what} at "
+                f"{say_time(event, now)}.")
+
+    def _name_event(self, said):
+        """The event, named by the model ("your haircut"): free speech has too many shapes for patterns (live
+        2026-11-30: the event in its own sentence; "and" heard as "in"). Kept only if its words were said."""
+        try:
+            got = self.ctx.llm.json(EVENT_PROMPT.format(said=said), EVENT_SCHEMA, max_tokens=40) or {}
+            what = str(got.get("what") or "").strip(" .,!?")
+        except Exception as e:
+            self.ctx.log(f"[reminders: naming the event failed: {e}]")
+            return "your event"
+        if what and named_in(what, said):
+            return what
+        self.ctx.log(f"[reminders: model named the event {what!r}, not what was said; ignored]")
+        return "your event"
+
+    def _insert(self, kind, what, when, source, event=None):
+        self.ctx.db.run("INSERT INTO reminders (id, kind, text, due_at, state, source, created_at, event_at) "
+                        "VALUES (?, ?, ?, ?, 'active', ?, ?, ?)",
+                        (uuid.uuid4().hex[:8], kind, what, when.timestamp(), source, now_text(),
+                         event.timestamp() if event else None))
+
     def _add(self, kind, what, when, source):
         if when - self.now() > dt.timedelta(days=366):
             return "I can only set reminders up to a year ahead."
-        self.ctx.db.run("INSERT INTO reminders (id, kind, text, due_at, state, source, created_at) "
-                        "VALUES (?, ?, ?, ?, 'active', ?, ?)",
-                        (uuid.uuid4().hex[:8], kind, what, when.timestamp(), source, now_text()))
+        self._insert(kind, what, when, source)
         at = say_time(when, self.now())
         if kind == "alarm":
             return f"Okay, alarm set for {at}."
@@ -236,14 +383,33 @@ class Reminders(Skill):
 
     def _describe(self, r, now):
         at = say_time(dt.datetime.fromtimestamp(r["due_at"]), now)
+        if r.get("event_at"):
+            return f"{r['text']} at {say_time(dt.datetime.fromtimestamp(r['event_at']), now)} (reminder at {at})"
         return f"an alarm at {at}" if r["kind"] == "alarm" else (f"{r['text']} at {at}" if r["text"] else
                                                                   f"a reminder at {at}")
+
+    def _describe_event(self, group, now):
+        r = group[0]
+        ats = " and ".join(say_time(dt.datetime.fromtimestamp(g["due_at"]), now) for g in group)
+        event = say_time(dt.datetime.fromtimestamp(r["event_at"]), now)
+        return f"{r['text']} at {event} (reminder{'s' if len(group) > 1 else ''} at {ats})"
 
     def _list(self):
         now, active = self.now(), self.active()
         if not active:
             return "You have no reminders or alarms set."
-        items = [self._describe(r, now) for r in active]
+        items, events = [], {}
+        for r in active:  # one line per appointment, however many reminders it has
+            if r.get("event_at"):
+                key = (r["text"], r["event_at"])
+                if key in events:
+                    events[key].append(r)
+                    continue
+                events[key] = [r]
+                items.append(key)
+            else:
+                items.append(self._describe(r, now))
+        items = [self._describe_event(events[i], now) if isinstance(i, tuple) else i for i in items]
         lead = "You have " + (f"{len(items)} set: " if len(items) > 1 else "")
         return lead + (items[0] if len(items) == 1 else ", ".join(items[:-1]) + ", and " + items[-1]) + "."
 

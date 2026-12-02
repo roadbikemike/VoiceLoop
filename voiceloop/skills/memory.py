@@ -37,6 +37,9 @@ Rules:
   cooking, the weather, a one-off task). Never guess or add details. Never repeat a fact already in the notes.
 - A question or request states no fact: asking about the weather in a city does not mean they live there, and
   asking about a topic does not mean they like it. Only statements about themselves count.
+- Asking an assistant to watch, track, look up or set something (a price, a listing, an address, how to be notified)
+  states nothing about the user: watching a house's price does not mean they own it, and choosing Telegram for a
+  watch is not a preference.
 - If a statement is split across two lines (for example a list that was cut off), combine them.
 - Write each fact as one short standalone sentence. Use the user's name if the notes give it, otherwise "The user".
 - If a new fact corrects or replaces an existing note, copy that note's text into "replaces", else use "".
