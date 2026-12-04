@@ -6,6 +6,10 @@ set -e
 cd "$(dirname "$0")"
 TAG=v2.6.0
 [ -d xiaozhi-esp32 ] || git clone -q -b "$TAG" --depth 1 https://github.com/78/xiaozhi-esp32.git
+# VoiceLoop patches (applied once; skipped when already in the checkout)
+for p in patches/*.patch; do
+  git -C xiaozhi-esp32 apply --reverse --check "../$p" 2>/dev/null || git -C xiaozhi-esp32 apply "../$p"
+done
 if [ ! -f local.env ]; then
   echo "Create firmware/local.env (git-ignored) with the address the speaker reaches this Mac at:"
   echo '  OTA_URL=http://<this Mac IP>:8765/xiaozhi/ota/'

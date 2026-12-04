@@ -1,0 +1,214 @@
+diff --git a/main/application.cc b/main/application.cc
+index 300a36c..5f5c620 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -700,10 +700,14 @@ void Application::InitializeProtocol() {
+                     glyphs.clear();
+                 }
+                 ESP_LOGI(TAG, ">> %s", text->valuestring);
+-                Schedule([display, message = std::string(text->valuestring),
++                Schedule([this, display, message = std::string(text->valuestring),
+                           glyphs = std::move(glyphs), bpp]() {
+                     display->AddTextGlyphs(glyphs, bpp);
+                     display->SetChatMessage("user", message.c_str());
++                    if (GetDeviceState() == kDeviceStateListening) {
++                        thinking_ = true;  // VoiceLoop: LED shows "thinking" until the reply starts
++                        Board::GetInstance().GetLed()->OnStateChanged();
++                    }
+                 });
+             }
+         } else if (strcmp(type->valuestring, "llm") == 0) {
+@@ -801,6 +805,7 @@ void Application::Alert(const char* status, const char* message, const char* emo
+ 
+ void Application::DismissAlert() {
+     last_error_message_.clear();
++    Board::GetInstance().GetLed()->OnStateChanged();  // VoiceLoop: clear the red error LED
+     if (GetDeviceState() == kDeviceStateIdle) {
+         auto display = Board::GetInstance().GetDisplay();
+         display->SetStatus(Lang::Strings::STANDBY);
+@@ -1036,6 +1041,7 @@ void Application::HandleStateChangedEvent() {
+     // Any state change invalidates a pending deferred listening start;
+     // the Listening case below re-arms it when needed.
+     pending_listening_start_ = false;
++    thinking_ = false;
+ 
+     auto& board = Board::GetInstance();
+     auto display = board.GetDisplay();
+diff --git a/main/application.h b/main/application.h
+index 866c2a7..424a02e 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -71,6 +71,9 @@ public:
+ 
+     DeviceState GetDeviceState() const { return state_machine_.GetState(); }
+     bool IsVoiceDetected() const { return audio_service_.IsVoiceDetected(); }
++    // VoiceLoop LEDs: words heard, answer not started yet / the last server connection failed
++    bool IsThinking() const { return thinking_; }
++    bool HasError() const { return !last_error_message_.empty(); }
+     
+     /**
+      * Request state transition
+@@ -142,6 +145,7 @@ private:
+     ListeningMode listening_mode_ = kListeningModeAutoStop;
+     AecMode aec_mode_ = kAecOff;
+     std::string last_error_message_;
++    bool thinking_ = false;
+     std::string startup_wake_word_hint_message_;
+     AudioService audio_service_;
+     NotifyPlayer notify_player_;
+diff --git a/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc b/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
+index 30de038..1744030 100644
+--- a/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
++++ b/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
+@@ -16,6 +16,7 @@
+ #include "esp32_camera.h"
+ #include "power_manager.h"
+ #include "power_save_timer.h"
++#include "korvo2_led.h"
+ 
+ #define TAG "esp32s3_korvo2_v3"
+ /* ADC Buttons */
+@@ -422,6 +423,11 @@ public:
+         return &audio_codec;
+     }
+ 
++    virtual Led* GetLed() override {
++        static Korvo2Led led(io_expander_);  // VoiceLoop: red/blue status LEDs
++        return &led;
++    }
++
+     virtual Display *GetDisplay() override {
+         return display_;
+     }
+diff --git a/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h b/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h
+new file mode 100644
+index 0000000..02d8dc0
+--- /dev/null
++++ b/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h
+@@ -0,0 +1,126 @@
++// VoiceLoop: the Korvo-2's two general LEDs, red D7 (GP_LED1) and blue D34 (GP_LED2).
++// Both hang off the TCA9554A I/O expander (P6, P7), each through an N-MOSFET: pin high = LED on.
++// Source: ESP32-S3-Korvo-2 V3.1 schematic, sheet 3 "General LEDs" (V3.0 uses the same expander pins).
++//
++//   blue on          listening, speaking
++//   blue blink       thinking (the words were heard, the answer has not started)
++//   blue fast blink  connecting to the server
++//   red blink        could not reach the server (cleared on the next good connection)
++//   red slow blink   no Wi-Fi / Wi-Fi setup
++//   red on           starting up, fatal error
++//   off              idle
++#ifndef _KORVO2_LED_H_
++#define _KORVO2_LED_H_
++
++#include "led/led.h"
++#include "application.h"
++
++#include <esp_io_expander.h>
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <mutex>
++
++class Korvo2Led : public Led {
++public:
++    explicit Korvo2Led(esp_io_expander_handle_t expander) : expander_(expander) {
++        if (expander_ == nullptr) {
++            return;
++        }
++        if (esp_io_expander_set_dir(expander_, kRed | kBlue, IO_EXPANDER_OUTPUT) != ESP_OK) {
++            ESP_LOGE("Korvo2Led", "could not set the LED pins as outputs");
++            expander_ = nullptr;
++            return;
++        }
++        esp_timer_create_args_t args = {};
++        args.callback = [](void* self) { static_cast<Korvo2Led*>(self)->Toggle(); };
++        args.arg = this;
++        args.name = "korvo2_led";
++        esp_timer_create(&args, &timer_);
++        Show(0, 0, 0);
++    }
++
++    void OnStateChanged() override {
++        auto& app = Application::GetInstance();
++        switch (app.GetDeviceState()) {
++            case kDeviceStateStarting:
++            case kDeviceStateFatalError:
++                Show(kRed, 0, 0);
++                break;
++            case kDeviceStateWifiConfiguring:
++                Show(0, kRed, 1000);
++                break;
++            case kDeviceStateConnecting:
++                Show(0, kBlue, 150);
++                break;
++            case kDeviceStateListening:
++                if (app.IsThinking()) {
++                    Show(0, kBlue, 300);
++                } else {
++                    Show(kBlue, 0, 0);
++                }
++                break;
++            case kDeviceStateSpeaking:
++            case kDeviceStateNotifying:
++                Show(kBlue, 0, 0);
++                break;
++            case kDeviceStateUpgrading:
++            case kDeviceStateActivating:
++                Show(0, kRed | kBlue, 300);
++                break;
++            default:  // idle and the rest
++                if (app.HasError()) {
++                    Show(0, kRed, 400);
++                } else {
++                    Show(0, 0, 0);
++                }
++                break;
++        }
++    }
++
++private:
++    static constexpr uint32_t kRed = IO_EXPANDER_PIN_NUM_6;
++    static constexpr uint32_t kBlue = IO_EXPANDER_PIN_NUM_7;
++
++    esp_io_expander_handle_t expander_ = nullptr;
++    esp_timer_handle_t timer_ = nullptr;
++    std::mutex mutex_;
++    uint32_t steady_ = 0, blink_ = 0;
++    bool blink_on_ = false;
++
++    // steady: pins held on; blink: pins toggled every period_ms (0 = no blinking)
++    void Show(uint32_t steady, uint32_t blink, int period_ms) {
++        if (expander_ == nullptr) {
++            return;
++        }
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (timer_ != nullptr) {
++            esp_timer_stop(timer_);  // returns an error when not running; harmless
++        }
++        steady_ = steady;
++        blink_ = blink;
++        blink_on_ = blink != 0;
++        Write();
++        if (blink != 0 && period_ms > 0 && timer_ != nullptr) {
++            esp_timer_start_periodic(timer_, period_ms * 1000ULL);
++        }
++    }
++
++    void Toggle() {
++        std::lock_guard<std::mutex> lock(mutex_);
++        blink_on_ = !blink_on_;
++        Write();
++    }
++
++    void Write() {  // caller holds mutex_
++        uint32_t on = steady_ | (blink_on_ ? blink_ : 0);
++        uint32_t off = (kRed | kBlue) & ~on;
++        if (on) {
++            esp_io_expander_set_level(expander_, on, 1);
++        }
++        if (off) {
++            esp_io_expander_set_level(expander_, off, 0);
++        }
++    }
++};
++
++#endif  // _KORVO2_LED_H_
