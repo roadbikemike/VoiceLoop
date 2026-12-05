@@ -161,8 +161,7 @@ def test_units_are_said_in_full(text, said):
     assert spoken(text) == said
 
 
-@pytest.mark.parametrize("text", ["Look in the min and max columns.", "The kg and lb buttons.", "Michigan, MI.",
-                                  "Visit mph.org"])
+@pytest.mark.parametrize("text", ["Look in the min and max columns.", "The kg and lb buttons.", "Michigan, MI."])
 def test_unit_letters_without_a_number_are_left_alone(text):
     assert spoken(text) == text
 
@@ -206,3 +205,21 @@ def test_street_addresses(text, said):
 def test_not_addresses(text):
     from voiceloop.speech import spoken as mod
     assert mod.ADDRESS.search(text) is None and mod.STATE_ZIP.search(text) is None
+
+
+@pytest.mark.parametrize("text, said", [
+    ("Go to google.com.", "Go to google dot com."),
+    ("See www.weather.gov for more.", "See www dot weather dot gov for more."),
+    ("Amazon.com, then docs.python.org", "Amazon dot com, then docs dot python dot org"),
+])
+def test_web_addresses_say_dot(text, said):
+    assert spoken(text) == said
+
+
+@pytest.mark.parametrize("text", ["It is 3.5 miles away.", "Yes. then we go.", "Done.Next one.", "Use a.m. or p.m. times."])
+def test_other_dots_are_left_alone(text):
+    assert spoken(text) == text
+
+
+def test_unit_letters_in_a_web_address_are_not_a_unit():
+    assert spoken("Visit mph.org") == "Visit mph dot org"

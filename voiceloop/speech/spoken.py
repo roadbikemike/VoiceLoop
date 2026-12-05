@@ -264,9 +264,15 @@ def _long_number(m):  # round numbers ("8000000 people") stay numbers; codes rar
     return m.group() if m.group().endswith("000") else digits(m.group())
 
 
+# google.com, www.weather.gov -> "google dot com" (the voice stopped at the dot as if the sentence ended): a "." with
+# no space before two or more lowercase letters. "3.5", "e.g.", "a.m." and "done. Next" do not match.
+DOT = re.compile(r"(?<=[A-Za-z0-9-])\.(?=[a-z]{2,}(?![A-Za-z]))")
+
+
 # In order: each rule sees the text the ones before it left (phone numbers before ranges, dates before years,
 # years before prices so "$1961" is never "nineteen sixty-one dollars").
 RULES = [
+    (DOT, " dot "),
     (ADDRESS, _address),
     (STATE_ZIP, _state),
     (DEGREES, _degrees),

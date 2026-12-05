@@ -22,8 +22,9 @@ cable to its **USB-to-UART** port (CP2102N, shows up as `/dev/ttyUSB0`). The Mac
    (older esptool: `esptool.py`, `write_flash`). Press the board's reset button afterwards.
 5. Log: `python3 -m serial.tools.miniterm /dev/ttyUSB0 115200` (Ctrl+] quits).
 6. Wi-Fi setup: the speaker opens a hotspot on first boot; join it from a phone and pick the 2.4 GHz network.
-7. On the Mac, run the server. The speaker is refused at first and its MAC is logged: add it to `device_ids` in
-   `config.toml` (see README "Firmware" steps 1-3).
+7. The speaker's MAC is already in `device_ids` in the Mac's `config.toml` (git-ignored, never commit it). On the Mac,
+   stop `wake.py`, then run `.venv/bin/python -m voiceloop.frontends.device_ws --with-headset`. The speaker needs TCP
+   8765 to the Mac (any source port).
 
 ## If the image is missing or stale: build on Linux
 Needs ESP-IDF `release/v6.1` in `~/esp/esp-idf` (~5.5 GB), then `firmware/local.env` with
