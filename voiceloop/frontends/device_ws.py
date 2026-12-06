@@ -51,6 +51,7 @@ UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
 LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
+ONE_WORD_S = 0.7   # a single word this short right after the wake word is the wake word itself
 MAX_FOLLOWUPS = 2  # answers to speech without "Jarvis" in a row; then the conversation ends (room chatter)
 
 
@@ -368,6 +369,10 @@ class DeviceSession:
             first = self.after_wake
             text = strip_wake(raw, first)
             addressed = first or bool(WAKE_RE.match(raw))
+            if first and len(text.split()) == 1 and u.voiced_s < ONE_WORD_S and not (STOP_RE.search(text) or parse(text)):
+                # One short word straight after the speaker woke is its own wake-word audio, however Whisper spelled it
+                # ("service", 2026-12-06): wait for the question instead of answering it.
+                text = ""
             if text:
                 self.after_wake = False
             if talking_over and self.answering():
@@ -378,7 +383,7 @@ class DeviceSession:
                     return
                 self.log(f"interrupted by {text!r}")
                 await self._stop_answer()
-                if STOP_RE.search(text) and len(text.split()) <= 3:
+                if STOP_RE.search(text) and len(text.split()) <= 3 and not (self.music.on and parse(text)):  # "stop music" is the radio's
                     self.deadline = time.time() + s.followup_s
                     return
             if not text:

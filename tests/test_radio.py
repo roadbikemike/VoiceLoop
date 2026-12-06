@@ -372,3 +372,10 @@ def test_a_garbled_wake_word_before_stop_still_stops_music(setup):
 def test_one_stray_word_before_stop_is_not_a_stop_when_nothing_plays(setup):
     r, _ = setup
     assert r.commands(T("bus stop")) is None
+
+
+def test_a_garbled_wake_word_before_a_full_command_still_works(setup):
+    """2026-12-06: "Jarvis, stop the music" was heard as "Carver, stop the music" and went to the slow model."""
+    r, player = setup
+    r.commands(T("play jazz"))
+    assert r.commands(T("Carver, stop the music.")) == "" and not player.playing

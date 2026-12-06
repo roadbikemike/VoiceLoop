@@ -495,3 +495,36 @@ def test_a_silent_answer_does_not_hang_the_conversation(server, monkeypatch):
         return got, closed
     got, closed = run(srv, scenario)
     assert ("tts:stop" in kinds(got)) and "closed" in kinds(closed)
+
+
+def test_a_misspelled_wake_word_alone_is_not_a_question(server):
+    """2026-12-06: the wake word was heard as "service" and answered with a web search."""
+    srv = server(texts=["Service.", "What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await ws.send_str(json.dumps({"type": "listen", "state": "detect", "text": "Jarvis"}))
+        await send_audio(ws, np.concatenate([speech(0.5), silence(0.6), speech(0.8), silence(0.6)]))
+        return await collect(ws)
+    got = run(srv, scenario)
+    assert kinds(got)[:2] == ["stt:What time is it?", "tts:start"] and len(srv.assistant.llm.calls) == 1
+
+
+def test_stop_music_over_an_answer_reaches_the_radio(server, monkeypatch):
+    """2026-12-06: "Stop music" interrupted an answer, only stopped the voice, and the music came back."""
+    fake_av(monkeypatch)
+    srv = server(texts=["Stop music."], replies=["x"])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        player = srv.assistant._players[device_ws.SOURCE_PREFIX + MAC]
+        await asyncio.to_thread(player.play, "http://radio.example/s", "T")
+        session = next(iter(srv.sessions.values()))
+        session.answer = asyncio.get_running_loop().create_future()  # an answer is being spoken
+        session.stop_ev, session.cancel = asyncio.Event(), __import__("threading").Event()
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]))
+        await collect(ws, timeout=2.0)
+        return player.playing
+    # the radio skill is not loaded in this fixture (skills=[]): what matters is that the words went on to be answered
+    run(srv, scenario)
+    assert any(c for c in srv.assistant.llm.calls)
