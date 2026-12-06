@@ -42,8 +42,8 @@ from ..chime import chime, speaks, wav_path
 from ..core import Assistant
 from ..speech.opus import Decoder, Encoder
 from ..skills.radio import parse
-from .device_music import DeviceMusic
-from .listening import END_RE, STOP_RE, THINK_RE, VAD, not_for_me, strip_wake
+from .device_music import PATH as RADIO_PATH, DeviceMusic
+from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, strip_wake
 
 OTA_PATH, WS_PATH = "/xiaozhi/ota/", "/xiaozhi/v1/"
 SOURCE_PREFIX = "device:"
@@ -51,6 +51,7 @@ UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
 LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
+MAX_FOLLOWUPS = 2  # answers to speech without "Jarvis" in a row; then the conversation ends (room chatter)
 
 
 def token_for(secret, device_id):
@@ -151,18 +152,20 @@ class DeviceServer:
         self.allowed = {d.lower() for d in settings.device_ids}
         self.sessions = {}  # device id -> DeviceSession while connected
         self.loop = None
+        self.music = {}     # device id -> DeviceMusic: kept across connections (the music plays while none is open)
         for d in self.allowed:
             assistant.add_notifier(SOURCE_PREFIX + d, functools.partial(self.deliver, d))
+            self.music[d] = DeviceMusic(d, log=self.log)
+            assistant.add_player(SOURCE_PREFIX + d, self.music[d])
 
     def app(self):
         app = web.Application()
         app.router.add_route("*", OTA_PATH, self.ota)  # POST, or GET when the speaker has no body to send
         app.router.add_get(WS_PATH, self.websocket)
+        app.router.add_get(RADIO_PATH + "{token}.ogg", self.radio)
 
-        async def closing(_app):  # Ctrl+C / kill: don't wait 60 s on speakers that stay connected while music plays
+        async def closing(_app):  # Ctrl+C / kill: don't wait on speakers that stay connected
             for session in list(self.sessions.values()):
-                if session.music:
-                    session.music.stop()
                 await session.close()
         app.on_shutdown.append(closing)
 
@@ -178,6 +181,14 @@ class DeviceServer:
         self.log(f"[device: refused {did or 'a request with no Device-Id'} from {request.remote}; "
                  "if it's yours, add its MAC to device_ids in config.toml]")
         return None
+
+    async def radio(self, request):
+        """The stream the speaker was told to fetch (its notify message). Only a token we just issued works."""
+        token = request.match_info["token"]
+        for music in self.music.values():
+            if music.token and music.token == token:
+                return await music.serve(request, token, web)
+        return web.Response(status=404)
 
     async def ota(self, request):
         """The speaker's start-up config request. Only `websocket` and `server_time`: no `activation` (no pairing
@@ -207,6 +218,7 @@ class DeviceServer:
         old = self.sessions.get(did)
         if old:
             await old.close()
+        self.music[did].host = request.host
         session = DeviceSession(self, ws, did)
         self.sessions[did] = session
         try:
@@ -246,16 +258,15 @@ class DeviceSession:
         self.process_lock, self.send_lock = asyncio.Lock(), asyncio.Lock()
         self.answer, self.stop_ev, self.cancel = None, asyncio.Event(), threading.Event()
         self.said, self.play_until, self.my_level, self.hello = [], 0.0, None, False
-        self.voice_epoch = 0  # counts every tts start/stop and abort: the music re-opens its stream after one
-        self.music = None
+        self.music = server.music[did]
         self.after_wake = False  # the next words may start with the speaker's own wake-word audio
+        self.followups = 0       # answers in a row to speech that did not start with "Jarvis"
+        self.tried_resume = False
 
     def log(self, m):
         self.srv.log(f"  [{self.id}] {m}")
 
     async def send_json(self, msg):
-        if msg.get("type") == "tts" and msg.get("state") in ("start", "stop"):
-            self.voice_epoch += 1
         if not self.ws.closed:
             async with self.send_lock:
                 await self.ws.send_str(json.dumps(msg))
@@ -270,8 +281,6 @@ class DeviceSession:
     # ----- the connection -----
     async def run(self):
         self.log("connected")
-        self.music = DeviceMusic(self, asyncio.get_running_loop(), log=self.srv.log)
-        self.srv.assistant.add_player(self.source, self.music)
         watch = asyncio.create_task(self._idle_watch())
         try:
             async for msg in self.ws:
@@ -287,8 +296,6 @@ class DeviceSession:
                     break
         finally:
             watch.cancel()
-            self.music.stop()
-            self.srv.assistant.remove_player(self.source, self.music)
             await self._stop_answer()
             self.conv.close()
             self.log("disconnected")
@@ -305,7 +312,7 @@ class DeviceSession:
             if state == "detect":
                 self.log(f"woke ({m.get('text', '')!r})")
                 self.after_wake = True
-                self.music.hold()
+                self.followups = 0
                 self.srv.assistant.on_wake(self.source)
             elif state == "start":
                 self.deadline = max(self.deadline, time.time() + self.srv.s.no_speech_s)
@@ -315,8 +322,6 @@ class DeviceSession:
                     asyncio.create_task(self._process(u))
         elif kind == "abort":
             self.log(f"speaker interrupted the answer ({m.get('reason', '')})")
-            self.voice_epoch += 1
-            self.music.pause()
             await self._stop_answer()
 
     def _audio(self, packet):
@@ -331,17 +336,25 @@ class DeviceSession:
     async def _idle_watch(self):
         while not self.ws.closed:
             await asyncio.sleep(0.2)
-            if self.seg.in_speech or self.process_lock.locked() or self.answering() or self.music.playing:
+            if self.seg.in_speech or self.process_lock.locked() or self.answering():
                 continue
             if time.time() > self.deadline:
                 self.log("conversation over (quiet)")
-                await self.close()
+                await self.finish()
                 return
+
+    async def finish(self):
+        """The conversation is over: hand the speaker back to the music (it closes this connection), else close."""
+        if not self.tried_resume:
+            self.tried_resume = True
+            if await self.music.resume(self):
+                self.deadline = time.time() + HELLO_S  # if the speaker ignores the notify, close after this
+                return
+        await self.close()
 
     # ----- what was said -----
     async def _process(self, u):
         s = self.srv.s
-        unsolicited = self.music.playing and not self.music.addressed()  # the mic hears the radio too: act only on "Jarvis"
         async with self.process_lock:
             talking_over = self.answering()
             if talking_over and u.voiced_s < BARGE_IN_S:
@@ -349,19 +362,9 @@ class DeviceSession:
             t = time.time()
             raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
             stt_s = time.time() - t
-            if unsolicited:
-                text = strip_wake(raw, True)
-                intent = parse(raw)
-                if text != raw.strip():
-                    self.log(f"woke over the music ({raw[:40]!r})")
-                elif intent and intent[0] != "play" and u.level >= s.music_command_level:
-                    self.log(f"radio command over the music ({raw[:40]!r}, level {u.level:.3f})")
-                else:  # the radio itself, or someone talking nearby
-                    self.log(f"(music playing; no wake word in {raw[:40]!r}; level {u.level:.3f}, {u.voiced_s:.2f}s)")
-                    return
-                self.music.hold()
-            else:
-                text = strip_wake(raw, self.after_wake)
+            first = self.after_wake
+            text = strip_wake(raw, first)
+            addressed = first or bool(WAKE_RE.match(raw))
             if text:
                 self.after_wake = False
             if talking_over and self.answering():
@@ -384,10 +387,18 @@ class DeviceSession:
             if why:
                 self.log(f"(ignored: {raw!r}; {why})")
                 return
+            if addressed:
+                self.followups = 0
+            elif self.followups >= MAX_FOLLOWUPS:  # room chatter keeps a conversation going for ever otherwise
+                self.log(f"(ignored: {raw!r}; {self.followups} answers without \"Jarvis\" already)")
+                await self.finish()
+                return
+            else:
+                self.followups += 1
             self.my_level = u.level if self.my_level is None else max(self.my_level * 0.8, u.level)
-            if END_RE.fullmatch(text.lower()):
+            if END_RE.fullmatch(text.lower()) and not (self.music.on and parse(text)):  # "stop" with music on is the radio's
                 self.log("ending the conversation")
-                await self.close()
+                await self.finish()
                 return
             self.log(f"You said: {text}  ({u.voiced_s:.2f}s of speech, level {u.level:.3f}, confidence {conf:.2f})")
             self.answer = asyncio.create_task(self._answer(text, u, stt_s))
@@ -414,9 +425,12 @@ class DeviceSession:
         threading.Thread(target=work, daemon=True).start()
         first = await self._stream(sentences, self.stop_ev)
         await self.send_json({"type": "tts", "state": "stop"})
-        self.music.release()
         interrupted = self.stop_ev.is_set()
         self.deadline = max(time.time(), self.play_until) + self.srv.s.followup_s
+        if not interrupted and self.music.on and (self.music.dirty or not self.music.streaming):
+            await asyncio.sleep(max(0.0, self.play_until - time.time()) + 0.3)  # let the answer finish first
+            if not self.ws.closed and not self.stop_ev.is_set():
+                await self.music.resume(self)
         reply = result.get("r")
         if reply:
             to_audio = first - u.last_voice_at if first else None

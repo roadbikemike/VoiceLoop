@@ -1,28 +1,36 @@
-"""Radio on a room speaker: the same Opus audio path as the voice, kept open while the music plays.
+"""Radio on a room speaker through the firmware's own `notify` player.
 
-Registered as the speaker's player (`assistant.add_player(source, DeviceMusic(session))`), so the radio skill works
-unchanged: play(url, name), stop(), playing, now, volume(delta). The stream is decoded to 24 kHz mono and sent between
-"tts start" and "tts stop", like an answer. The music holds (is not sent) while the speaker is being talked to or an
-answer is spoken, and carries on afterwards; "Jarvis" over the music reaches the server as the speaker's usual abort.
-While it plays, the connection is not closed for being quiet. No firmware change."""
+The speaker plays an Ogg Opus stream from an http URL while it is idle (voice processing off, "Jarvis" still heard).
+So the music is not sent over the conversation connection: after the answer that started or changed it, the server
+sends {"type": "notify", "audio_url": ".../xiaozhi/radio/<id>.ogg"}; the patched firmware (voiceloop-notify-in-
+conversation.patch) closes the conversation and plays that stream. This server decodes the station, applies the volume
+and serves it as a chunked Ogg Opus response. "Jarvis" makes the firmware stop the stream and open a conversation;
+after the answer the music resumes (at a new volume or station if asked); "stop" does not resume.
+
+Registered as the speaker's player (`assistant.add_player(source, DeviceMusic(...))`), so the radio skill works
+unchanged: play(url, name), stop(), playing, now, volume(delta). One DeviceMusic per speaker, kept across connections."""
 import asyncio
+import queue
+import secrets
+import struct
 import threading
 import time
 
 import numpy as np
 
 from ..skills.radio import PlayError
+from ..speech.opus import Encoder
 
-RATE = 24000
+RATE, FRAME_MS = 24000, 60
 FIRST_AUDIO_S = 8.0   # a station that sends no audio within this is skipped
-BUFFER_S = 4.0        # decoded audio kept ahead of sending
 READ_TIMEOUT_S = 15.0
 RECONNECTS = 1
 RECONNECT_WAIT_S = 1.0
-CHUNK_S = 0.24        # sent in pieces this long (whole Opus frames), so ducking, holds and "stop" act within about this time
 MAX_BAD_PACKETS = 50  # in a row
-DUCK = 0.2            # music level while it listens for the question after "Jarvis"
-HOLD_S = 6.0          # after "Jarvis", wait this long for the question before the music carries on
+AHEAD_FRAMES = 60     # decoded audio kept ahead of sending (3.6 s)
+START_LEVEL = 0.5
+STREAM_WAIT_S = 10.0  # after the notify, the speaker should ask for the stream within this
+PATH = "/xiaozhi/radio/"
 
 
 def frames(container, av):
@@ -42,171 +50,211 @@ def frames(container, av):
         yield from decoded
 
 
+# ----- Ogg Opus, written by hand: one Opus packet per page -----
+def _crc_table():
+    table = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            r = ((r << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if r & 0x80000000 else (r << 1) & 0xFFFFFFFF
+        table.append(r)
+    return table
+
+
+_CRC = _crc_table()
+
+
+def ogg_page(serial, seq, granule, payload, flags=0):
+    segs, n = [], len(payload)
+    while n >= 255:
+        segs.append(255)
+        n -= 255
+    segs.append(n)
+    if len(segs) > 255:
+        raise ValueError("packet too long for one page")
+    page = bytearray(b"OggS" + struct.pack("<BBqIIIB", 0, flags, granule, serial, seq, 0, len(segs)))
+    page += bytes(segs) + payload
+    crc = 0
+    for b in page:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _CRC[(crc >> 24) ^ b]
+    page[22:26] = struct.pack("<I", crc)
+    return bytes(page)
+
+
+def ogg_head(serial):
+    """The two header pages: OpusHead (mono, 24 kHz input) and OpusTags."""
+    head = b"OpusHead" + struct.pack("<BBHIhB", 1, 1, 312, RATE, 0, 0)
+    vendor = b"voiceloop"
+    tags = b"OpusTags" + struct.pack("<I", len(vendor)) + vendor + struct.pack("<I", 0)
+    return ogg_page(serial, 0, 0, head, flags=2) + ogg_page(serial, 1, 0, tags)
+
+
+def probe(url, av_module=None):
+    """Raise PlayError unless the station gives audio within FIRST_AUDIO_S."""
+    av = av_module
+    if av is None:
+        import av
+    container = None
+    try:
+        container = av.open(url, timeout=(FIRST_AUDIO_S, READ_TIMEOUT_S))
+        for _ in frames(container, av):
+            return
+        raise PlayError("no audio")
+    except PlayError:
+        raise
+    except Exception as e:
+        raise PlayError(str(e)[:80] or type(e).__name__)
+    finally:
+        if container is not None:
+            try:
+                container.close()
+            except Exception:
+                pass
+
+
+def decode_station(url, name, put, stop, log):
+    """Station -> 24 kHz mono float32 pieces through put(); runs until `stop` or the station is given up on.
+    Returns "" when stopped, else why it ended."""
+    import av
+    drops = 0
+    while not stop.is_set():
+        container, got, why = None, False, "the stream ended"
+        try:
+            container = av.open(url, timeout=(FIRST_AUDIO_S, READ_TIMEOUT_S))
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=RATE)
+            for frame in frames(container, av):
+                for f in resampler.resample(frame):
+                    put(np.asarray(f.to_ndarray(), np.float32).reshape(-1))
+                    got = True
+                if stop.is_set():
+                    return ""
+        except Exception as e:
+            why = str(e)[:80] or type(e).__name__
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+        if stop.is_set():
+            return ""
+        drops = 1 if got else drops + 1
+        if drops > RECONNECTS:
+            return why
+        log(f"[radio: {name} dropped ({why}); reconnecting]")
+        time.sleep(RECONNECT_WAIT_S)
+    return ""
+
+
 class DeviceMusic:
-    def __init__(self, session, loop, level=0.25, log=print):  # quiet: the speaker's own wake word has to hear you over it
-        self.session, self.loop, self.level, self.log = session, loop, level, log
-        self.now, self.on_drop = None, None
+    def __init__(self, did, log=print, level=START_LEVEL):
+        self.did, self.log, self.level = did, log, level
+        self.url = self.now = None
+        self.on = False        # music is wanted: playing now, or waiting to resume after an answer
+        self.dirty = False     # play/volume changed since the stream was last started
+        self.token = None      # the one stream id the speaker may fetch
+        self.streaming = False
+        self.sent_at = 0.0
+        self.host = ""         # this server as the speaker reaches it (from its websocket request)
+        self.on_drop = None
         self.lock = threading.Lock()
-        self._job = None  # (stop event, decoder thread, sender task)
-        self.hold_until = 0.0   # dimmed (the server heard "Jarvis" in the transcript)
-        self.pause_until = 0.0  # silent (the speaker itself heard "Jarvis", stopped playing and is listening)
 
     @property
     def playing(self):
-        job = self._job
-        return job is not None and not job[0].is_set() and job[1].is_alive()
-
-    def hold(self, seconds=HOLD_S):
-        """The speaker was just woken: keep the music quiet while the question comes."""
-        self.hold_until = max(self.hold_until, time.time() + seconds)
-
-    def pause(self, seconds=HOLD_S):
-        """The speaker heard "Jarvis" and left its speaking state to listen: do not open the stream again (that would
-        pull it back out of listening and cut the question off) until the question is answered or this runs out."""
-        self.pause_until = max(self.pause_until, time.time() + seconds)
-
-    def release(self):
-        """The question has been answered: the music comes back at once, at its (new) level, not when the window ends."""
-        self.hold_until = self.pause_until = 0.0
-
-    def listening(self):
-        """Someone just said "Jarvis": the music goes down (not off) while the question is asked."""
-        s = self.session
-        if s.seg.in_speech and time.time() < self.hold_until:
-            self.hold_until = time.time() + 1.5  # the question is still being asked
-        if s.seg.in_speech and time.time() < self.pause_until:
-            self.pause_until = time.time() + 1.5
-        return time.time() < self.hold_until
-
-    def held(self):
-        """An answer is being made or spoken: the voice has the speaker, the music waits (it is not mixed in)."""
-        return self.session.answering() or time.time() < self.pause_until
-
-    def addressed(self):
-        return self.held() or self.listening()
+        return self.on
 
     # ----- control (called from the assistant's worker thread) -----
     def play(self, url, name):
-        import av
-        stop, ready, failed = threading.Event(), threading.Event(), []
-        astop = asyncio.Event()  # the same stop, for the event loop (stop() sets both)
-        chunks, lock = [], threading.Lock()
-        size = {"n": 0}
-
-        def decode():
-            drops = 0
-            while not stop.is_set():
-                container, got, why = None, False, "the stream ended"
-                try:
-                    container = av.open(url, timeout=(FIRST_AUDIO_S, READ_TIMEOUT_S))
-                    resampler = av.AudioResampler(format="flt", layout="mono", rate=RATE)
-                    for frame in frames(container, av):
-                        for f in resampler.resample(frame):
-                            chunk = np.asarray(f.to_ndarray(), np.float32).reshape(-1)
-                            while not stop.is_set():
-                                with lock:
-                                    if size["n"] < BUFFER_S * RATE:
-                                        chunks.append(chunk)
-                                        size["n"] += len(chunk)
-                                        break
-                                time.sleep(0.05)
-                        if stop.is_set():
-                            return
-                        got = True
-                        if size["n"] >= RATE // 2:
-                            ready.set()
-                except Exception as e:
-                    why = str(e)[:80] or type(e).__name__
-                finally:
-                    if container is not None:
-                        try:
-                            container.close()
-                        except Exception:
-                            pass
-                if stop.is_set():
-                    return
-                if not ready.is_set():
-                    failed.append(why)
-                    ready.set()
-                    return
-                drops = 1 if got else drops + 1
-                if drops > RECONNECTS:
-                    self.log(f"[radio: {name} dropped ({why}); giving up on it]")
-                    threading.Thread(target=self._dropped, args=(stop, name), daemon=True).start()
-                    return
-                self.log(f"[radio: {name} dropped ({why}); reconnecting]")
-                time.sleep(RECONNECT_WAIT_S)
-
-        def take(n):
-            with lock:
-                if not chunks:
-                    return np.zeros(0, np.float32)
-                audio = np.concatenate(chunks)
-                out, rest = audio[:n], audio[n:]
-                chunks.clear()
-                if len(rest):
-                    chunks.append(rest)
-                size["n"] = len(rest)
-                return out
-
-        thread = threading.Thread(target=decode, daemon=True)
-        thread.start()
-        ready.wait(FIRST_AUDIO_S + 2)
-        if failed or not size["n"]:
-            stop.set()
-            raise PlayError(failed[0] if failed else "no audio")
-        self.stop()  # the new station has audio: only now cut the old one
-        task = asyncio.run_coroutine_threadsafe(self._send(take, stop, astop, name), self.loop)
+        probe(url)
         with self.lock:
-            self._job, self.now = (stop, thread, task, astop), name
+            self.url, self.now, self.on, self.dirty, self.token = url, name, True, True, None
 
     def stop(self):
         with self.lock:
-            job, self._job, self.now = self._job, None, None
-        if job:
-            job[0].set()
-            self.loop.call_soon_threadsafe(job[3].set)
+            self.on, self.dirty, self.url, self.now, self.token = False, False, None, None, None
 
     def volume(self, delta):
         self.level = min(1.0, max(0.05, self.level + delta))
+        self.dirty = True
         return self.level
 
-    def _dropped(self, stop_event, name):
+    # ----- the speaker's side -----
+    async def resume(self, session):
+        """Tell the speaker to play the stream (it closes this conversation to do so). False when nothing to play."""
+        if not (self.on and self.host and (self.dirty or not self.streaming)):
+            return False
+        if self.token and not self.dirty and time.time() - self.sent_at < STREAM_WAIT_S:
+            return True  # the speaker was just told; a second notify would invalidate the first stream id
+        self.sent_at = time.time()
         with self.lock:
-            current = self._job is not None and self._job[0] is stop_event
-        if not current:
-            return
-        if self.on_drop:
-            try:
-                self.on_drop(name)
-                return
-            except Exception as e:
-                self.log(f"[radio: finding another station failed: {e}]")
-        self.stop()
+            self.token, self.dirty = secrets.token_urlsafe(12), False
+            token = self.token
+        await session.send_json({"type": "notify", "audio_url": f"http://{self.host}{PATH}{token}.ogg"})
+        self.log(f"[radio: {self.now} -> speaker {self.did} (level {self.level:.2f})]")
+        return True
 
-    # ----- sending (runs on the server's event loop) -----
-    async def _send(self, take, stop, astop, name):
-        s, opened, carry = self.session, None, np.zeros(0, np.float32)
-        frame = s.enc.frame  # samples in one Opus frame: send only whole frames, or each piece ends in a silent gap  # opened: the session's voice counter when our "tts start" went out
+    async def serve(self, request, token, web):
+        """GET /xiaozhi/radio/<token>.ogg: the station as chunked Ogg Opus, volume applied as it is encoded."""
+        with self.lock:
+            if not (self.on and self.token and secrets.compare_digest(token, self.token)):
+                return web.Response(status=404)
+            url, name = self.url, self.now
+        resp = web.StreamResponse(headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store"})
+        await resp.prepare(request)
+        serial = int.from_bytes(secrets.token_bytes(4), "little")
+        stop, q, result = threading.Event(), queue.Queue(AHEAD_FRAMES), {}
+        self.streaming = True
+        pending = {"a": np.zeros(0, np.float32)}
+        frame = RATE * FRAME_MS // 1000
+
+        def put(pcm):
+            buf = np.concatenate([pending["a"], pcm])
+            whole = len(buf) // frame * frame
+            pending["a"] = buf[whole:]
+            for i in range(0, whole, frame):
+                while not stop.is_set():
+                    try:
+                        q.put(buf[i:i + frame], timeout=0.2)
+                        break
+                    except queue.Full:
+                        pass
+
+        def run():
+            result["why"] = decode_station(url, name, put, stop, self.log)
+            try:
+                q.put(None, timeout=1.0)
+            except queue.Full:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
+        enc, seq, granule = Encoder(RATE, FRAME_MS), 2, 0
         try:
-            while not stop.is_set() and not s.ws.closed:
-                if self.held():
-                    await asyncio.sleep(0.1)
+            await resp.write(ogg_head(serial))
+            while True:
+                try:
+                    pcm = await asyncio.to_thread(q.get, True, 0.5)
+                except queue.Empty:
                     continue
-                if opened != s.voice_epoch:
-                    await s.send_json({"type": "tts", "state": "start"})
-                    await s.send_json({"type": "tts", "state": "sentence_start", "text": name})
-                    opened = s.voice_epoch
-                pcm = np.concatenate([carry, take(int(CHUNK_S * RATE))])
-                whole = len(pcm) // frame * frame
-                if not whole:
-                    carry = pcm
-                    await asyncio.sleep(0.05)
-                    continue
-                carry = pcm[whole:]
-                _, finished = await s._send(pcm[:whole] * self.level * (DUCK if self.listening() else 1.0), astop)
-                if not finished and not stop.is_set():
-                    opened = None  # open again when the music carries on
+                if pcm is None:
+                    break
+                for packet in enc.frames(pcm * self.level):
+                    granule += frame * 2  # Ogg Opus counts 48 kHz samples
+                    await resp.write(ogg_page(serial, seq, granule, packet))
+                    seq += 1
+        except (ConnectionResetError, asyncio.CancelledError):
+            self.log(f"[radio: speaker {self.did} left the stream]")
+            raise
         finally:
-            if not s.ws.closed and opened == s.voice_epoch and self._job is None:
-                await s.send_json({"type": "tts", "state": "stop"})
+            stop.set()
+            self.streaming = False
+            with self.lock:
+                if self.token == token:
+                    self.token = None
+        if result.get("why"):
+            self.log(f"[radio: {name} dropped ({result['why']}); giving up on it]")
+            self.stop()
+        try:
+            await resp.write_eof()
+        except ConnectionResetError:
+            pass
+        return resp

@@ -49,9 +49,8 @@
 # no_speech_s = 5.0    # give up if you say nothing after the chime
 # max_s = 20.0    # longest question
 # followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
-# followup_level = 0.35    # a follow-up must be at least this loud vs the voice that woke it
+# followup_level = 0.5    # a follow-up must be at least this loud vs the voice that woke it
 # followup_min_confidence = -1.0    # ...and Whisper at least this sure (avg log-prob; 0 = certain)
-# music_command_level = 0.006  # while music plays, a plain command ("turn it up") must be this loud
 # min_voiced_s = 0.3    # less speech than this in a clip = noise
 
 # --- storage ---

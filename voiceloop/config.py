@@ -53,9 +53,8 @@ class Settings:
     no_speech_s: float = 5.0          # give up if you say nothing after the chime
     max_s: float = 20.0               # longest question
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
-    followup_level: float = 0.35      # a follow-up must be at least this loud vs the voice that woke it
+    followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
     followup_min_confidence: float = -1.0  # ...and Whisper at least this sure (avg log-prob; 0 = certain)
-    music_command_level: float = 0.006  # while music plays, a plain command ('turn it up') must be this loud: the radio leaks in at ~0.003, a voice is ~0.01 (2026-12-06)
     min_voiced_s: float = 0.3         # less speech than this in a clip = noise
     # storage
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")

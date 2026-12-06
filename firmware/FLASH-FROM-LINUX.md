@@ -65,3 +65,11 @@ Flash and report only. Do not change the wake word, add alerts, or build the par
 - **Mic gain**: `patches/voiceloop-mic-gain.patch` raises the ES7210 input gain from the stock 30 dB to 36 dB (one mic
   channel; AGC and noise suppression are off). Result (founder, 2026-12-06): wake-word range improved "dramatically" (before: only within a few feet).
   Not measured with numbers or checked for false triggers.
+
+## Music firmware, 2026-12-06 (build and flash on Linux; nothing is built on the Mac for this)
+New patch `patches/voiceloop-notify-in-conversation.patch`: the speaker accepts a `notify` while a conversation is open
+(it remembers the URL, closes the conversation, then plays the stream). Compiled once on the Mac to check it; **not flashed**.
+1. Copy the repo's current `firmware/` (the new patch is picked up by `build.sh` automatically), run `firmware/build.sh`.
+2. Flash only the app, which keeps the Wi-Fi: `esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x20000 build/xiaozhi.bin`
+3. On the Mac, restart the server. Test (pass/fail in NEXT-MUSIC-PLAN.md): say "Jarvis, play 80s music"; the answer is
+   spoken, then the music starts about a second later. "Jarvis, louder / quieter / what's playing / stop".

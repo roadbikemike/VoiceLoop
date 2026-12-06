@@ -1,0 +1,50 @@
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -611,7 +611,15 @@
+         Schedule([this]() {
+             auto display = Board::GetInstance().GetDisplay();
+             display->SetChatMessage("system", "");
+-            SetDeviceState(kDeviceStateIdle);
++            if (GetDeviceState() != kDeviceStateNotifying) {
++                SetDeviceState(kDeviceStateIdle);
++            }
++            // VoiceLoop: a notify that arrived during a conversation starts once the channel is closed.
++            if (!pending_notify_url_.empty()) {
++                std::string url = std::move(pending_notify_url_);
++                pending_notify_url_.clear();
++                StartNotification(std::move(url), {});
++            }
+         });
+     });
+ 
+@@ -1211,6 +1219,20 @@
+ }
+ 
+ void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
++    // VoiceLoop: during an open conversation, remember the URL and close the channel; the close handler starts it.
++    if (GetDeviceState() != kDeviceStateIdle && protocol_ && protocol_->IsAudioChannelOpened()) {
++        pending_notify_url_ = std::move(audio_url);
++        protocol_->CloseAudioChannel();
++        // Dropping the socket may not fire the close callback; make sure the pending URL starts (once).
++        Schedule([this]() {
++            if (pending_notify_url_.empty()) return;
++            if (GetDeviceState() != kDeviceStateNotifying) SetDeviceState(kDeviceStateIdle);
++            std::string url = std::move(pending_notify_url_);
++            pending_notify_url_.clear();
++            StartNotification(std::move(url), {});
++        });
++        return;
++    }
+     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
+         return;
+--- a/main/application.h
++++ b/main/application.h
+@@ -150,6 +150,7 @@
+     AudioService audio_service_;
+     NotifyPlayer notify_player_;
+     uint32_t notification_playback_id_ = 0;
++    std::string pending_notify_url_;  // VoiceLoop: notify received during a conversation
+     std::unique_ptr<Ota> ota_;
+ 
+     std::function<void(const std::string&)> mcp_broadcast_callback_;
