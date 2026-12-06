@@ -237,6 +237,13 @@ class Radio(Skill):
         upbeat") goes to the model, which has the radio tools and knows what is playing."""
         intent = parse(turn.text)
         if intent is None:
+            # While music plays, the speaker's own wake-word audio often leads the sentence as a garbled word
+            # ("service stop" for "Jarvis, stop", 2026-12-06): one stray word plus a bare stop is still "stop".
+            p = self.player(turn.source)
+            m = re.fullmatch(r"\w+ (.+)", _clean(turn.text))
+            if p is not None and p.playing and m and BARE_STOP.fullmatch(m.group(1)):
+                intent = ("stop", "bare")
+        if intent is None:
             return None
         kind, arg = intent
         if kind == "play" and arg:

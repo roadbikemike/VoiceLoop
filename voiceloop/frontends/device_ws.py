@@ -478,13 +478,19 @@ class DeviceSession:
         audio_q = asyncio.Queue()
 
         async def make():
-            while True:
-                text = await sentences.get()
-                if text is None or stop.is_set():
-                    break
-                pcm, sr = await asyncio.to_thread(self.srv.tts.synthesize, text)
-                await audio_q.put((text, resample(pcm, sr, DOWN_RATE)))
-            await audio_q.put(None)
+            try:
+                while True:
+                    text = await sentences.get()
+                    if text is None or stop.is_set():
+                        break
+                    if not text.strip():  # a silent answer ("stop the music" is ""): nothing to say
+                        continue
+                    pcm, sr = await asyncio.to_thread(self.srv.tts.synthesize, text)
+                    await audio_q.put((text, resample(pcm, sr, DOWN_RATE)))
+            except Exception as e:  # the voice failed: end the answer rather than wait for it for ever
+                self.log(f"voice error: {type(e).__name__}: {e}")
+            finally:
+                await audio_q.put(None)
 
         maker, first = asyncio.create_task(make()), None
         try:

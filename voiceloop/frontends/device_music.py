@@ -241,7 +241,10 @@ class DeviceMusic:
                     granule += frame * 2  # Ogg Opus counts 48 kHz samples
                     await resp.write(ogg_page(serial, seq, granule, packet))
                     seq += 1
-        except (ConnectionResetError, asyncio.CancelledError):
+        except ConnectionResetError:  # the speaker left (Jarvis, or it stopped): not an error
+            self.log(f"[radio: speaker {self.did} left the stream]")
+            return resp
+        except asyncio.CancelledError:
             self.log(f"[radio: speaker {self.did} left the stream]")
             raise
         finally:

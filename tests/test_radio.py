@@ -360,3 +360,15 @@ def test_dropped_with_none_left_stops_and_says_so(setup, ctx):
     r.dropped("headset", "Jazz24")
     assert not player.playing
     assert ctx.notices[-1].text == "Jazz24 stopped, and I couldn't find another jazz station that works."
+
+
+def test_a_garbled_wake_word_before_stop_still_stops_music(setup):
+    """2026-12-06 on the speaker: "Jarvis, stop" was heard as "service stop" and went to the model."""
+    r, player = setup
+    r.commands(T("play jazz"))
+    assert r.commands(T("service stop")) == "" and not player.playing
+
+
+def test_one_stray_word_before_stop_is_not_a_stop_when_nothing_plays(setup):
+    r, _ = setup
+    assert r.commands(T("bus stop")) is None

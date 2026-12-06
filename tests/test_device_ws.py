@@ -472,3 +472,26 @@ def test_the_stream_url_has_the_server_port_even_when_the_speaker_sends_host_wit
         return note
     note = run(srv, scenario)
     assert note["audio_url"].startswith(f"http://192.168.50.10:{srv.s.device_port}/xiaozhi/radio/")
+
+
+def test_a_silent_answer_does_not_hang_the_conversation(server, monkeypatch):
+    """2026-12-06: "stop the music" answers with "" and the speaker stayed blue: the voice stage waited for it for ever."""
+    srv = server(texts=["Stop the music."], replies=["x"])
+    real = srv.tts.synthesize
+
+    def picky(text):  # the real voice cannot make audio from nothing
+        if not text.strip():
+            raise ValueError("no text")
+        return real(text)
+    monkeypatch.setattr(srv.tts, "synthesize", picky)
+    monkeypatch.setattr(srv.assistant, "handle", lambda text, conv, think=False, cancel=None, on_sentence=None: (
+        on_sentence(""), on_sentence(None), None)[-1])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await _ask(ws)
+        got = await collect(ws, timeout=3.0)
+        closed = await collect(ws, until_stops=99, timeout=4.0)
+        return got, closed
+    got, closed = run(srv, scenario)
+    assert ("tts:stop" in kinds(got)) and "closed" in kinds(closed)
