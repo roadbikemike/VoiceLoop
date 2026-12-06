@@ -40,6 +40,10 @@ class Settings:
     device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"
+    # Vocabulary hint for Whisper (initial_prompt); "" = off. Measured 2026-12-06 (tools/stt_bias_test.py, 480 clips):
+    # commands 92.7% -> 98.6% understood, questions unchanged, nothing invented from silence or music.
+    whisper_hint: str = ("Jarvis, play Christmas music. Play 80s rock. Stop the music. Turn it up. Turn it down. "
+                         "What's playing? Something else.")
     tts: str = "kokoro"               # kokoro or say
     kokoro_voice: str = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
     kokoro_speed: float = 1.0         # 1.0 normal; 1.1-1.2 brisker

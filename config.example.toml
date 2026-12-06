@@ -35,6 +35,7 @@
 
 # --- speech ---
 # whisper = "mlx-community/whisper-large-v3-turbo"
+# whisper_hint = "Jarvis, play Christmas music. Play 80s rock. Stop the music. Turn it up. Turn it down. What's playing? Something else."    # words Whisper should expect ("" = off)
 # tts = "kokoro"    # kokoro or say
 # kokoro_voice = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
 # kokoro_speed = 1.0           # 1.0 normal; 1.1-1.2 brisker

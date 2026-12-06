@@ -556,7 +556,7 @@ def main():
               "device_ids in config.toml and restart.", flush=True)
     assistant = Assistant(s, log=lambda m: print(f"  {m}", flush=True))
     print("Loading (Whisper, voice, LLM)...", flush=True)
-    stt, tts = STT(s.whisper), TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed)
+    stt, tts = STT(s.whisper, s.whisper_hint), TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed)
     stt.warm()
     tts.warm()
     server = DeviceServer(s, assistant, stt, tts)
