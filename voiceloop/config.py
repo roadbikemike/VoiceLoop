@@ -40,10 +40,10 @@ class Settings:
     device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"
-    # Vocabulary hint for Whisper (initial_prompt); "" = off. Measured 2026-12-06 (tools/stt_bias_test.py, 480 clips):
-    # commands 92.7% -> 98.6% understood, questions unchanged, nothing invented from silence or music.
-    whisper_hint: str = ("Jarvis, play Christmas music. Play 80s rock. Stop the music. Turn it up. Turn it down. "
-                         "What's playing? Something else.")
+    # Vocabulary hint for Whisper (initial_prompt); "" = off. Off since 2026-12-06: synthetic voices said it helps
+    # (tools/stt_bias_test.py: commands 92.7% -> 98.6%), but on the real speaker soft "turn on the kitchen lights" came
+    # out as "play." (confidence -0.29) on its first evening. Retry only measured on real recordings.
+    whisper_hint: str = ""
     tts: str = "kokoro"               # kokoro or say
     kokoro_voice: str = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
     kokoro_speed: float = 1.0         # 1.0 normal; 1.1-1.2 brisker
@@ -59,6 +59,7 @@ class Settings:
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
     followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
     followup_min_confidence: float = -1.0  # ...and Whisper at least this sure (avg log-prob; 0 = certain)
+    min_confidence: float = -1.0      # the words after "Jarvis" below this (Whisper guessing): "Sorry, I didn't catch that"
     min_voiced_s: float = 0.3         # less speech than this in a clip = noise
     # storage
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")

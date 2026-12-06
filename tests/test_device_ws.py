@@ -34,7 +34,8 @@ class FakeSTT:
 
     def transcribe_scored(self, audio):
         self.heard.append(len(audio) / 16000)
-        return (self.texts.pop(0) if self.texts else ""), -0.2
+        t = self.texts.pop(0) if self.texts else ""
+        return t if isinstance(t, tuple) else (t, -0.2)
 
 
 class FakeTTS:
@@ -548,3 +549,36 @@ def test_a_finished_command_closes_the_conversation_at_once(server, monkeypatch)
         await collect(ws, timeout=3.0)
         return await collect(ws, until_stops=99, timeout=1.5)  # far less than followup_s: it is closed for us
     assert "closed" in kinds(run(srv, scenario))
+
+
+def test_a_guess_is_not_answered_it_asks_again_and_answers_the_repeat(server):
+    """2026-12-06: soft "turn off the kitchen lights" was heard as "Okay, sure. Don't forget to make it." (confidence
+    -1.42) and answered. Values on the real speaker: understood -0.3 to -0.55; wrong -0.97 and -1.42."""
+    srv = server(texts=[("Okay, sure. Don't forget to make it.", -1.42), ("What time is it?", -0.4)], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await ws.send_str(json.dumps({"type": "listen", "state": "detect", "text": "Jarvis"}))
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]))
+        first = await collect(ws, timeout=3.0)
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]))
+        second = await collect(ws, timeout=3.0)
+        return first, second
+    first, second = run(srv, scenario)
+    assert "stt:Okay, sure. Don't forget to make it." not in kinds(first) and "tts:start" in kinds(first)
+    assert kinds(second)[0] == "stt:What time is it?" and len(srv.assistant.llm.calls) == 1
+
+
+def test_without_wake_word_audio_the_first_words_are_answered_and_count_as_addressed(server):
+    """Firmware with CONFIG_SEND_WAKE_WORD_DATA=n (2026-12-06) sends no "listen detect" and no wake-word audio: the
+    connection itself is the wake. The first words are a question to me, not a follow-up."""
+    srv = server(texts=["Turn off the kitchen lights.", "Thanks a lot.", "And the porch.", "And the garage."],
+                 replies=["A.", "B.", "C.", "D."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        for _ in range(4):
+            await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))
+            await collect(ws, timeout=1.5)
+    run(srv, scenario)
+    assert len(srv.assistant.llm.calls) == 3  # the first turn, then two follow-ups (the first is not a follow-up)

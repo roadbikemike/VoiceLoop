@@ -263,9 +263,11 @@ class DeviceSession:
         self.answer, self.stop_ev, self.cancel = None, asyncio.Event(), threading.Event()
         self.said, self.play_until, self.my_level, self.hello = [], 0.0, None, False
         self.music = server.music[did]
-        self.after_wake = False  # the next words may start with the speaker's own wake-word audio
+        self.after_wake = False  # the next words may start with the speaker's own wake-word audio (old firmware)
+        self.fresh = True        # the next words are said to me: a connection only opens after "Jarvis"
         self.followups = 0       # answers in a row to speech that did not start with "Jarvis"
         self.tried_resume = False
+        self.reasked = False     # already said "Sorry, I didn't catch that" once in this conversation
 
     def log(self, m):
         self.srv.log(f"  [{self.id}] {m}")
@@ -308,6 +310,8 @@ class DeviceSession:
         kind = m.get("type")
         if kind == "hello":
             self.hello = True
+            self.srv.assistant.on_wake(self.source)  # the connection is the wake (the firmware sends no "detect" now)
+            self.deadline = time.time() + self.srv.s.no_speech_s  # "Jarvis" and then nothing: close after this
             await self.send_json({"type": "hello", "transport": "websocket", "session_id": uuid.uuid4().hex,
                                   "audio_params": {"format": "opus", "sample_rate": DOWN_RATE, "channels": 1,
                                                    "frame_duration": FRAME_MS}})
@@ -315,7 +319,7 @@ class DeviceSession:
             state = m.get("state")
             if state == "detect":
                 self.log(f"woke ({m.get('text', '')!r})")
-                self.after_wake = True
+                self.after_wake = self.fresh = True
                 self.followups = 0
                 self.srv.assistant.on_wake(self.source)
             elif state == "start":
@@ -368,13 +372,13 @@ class DeviceSession:
             stt_s = time.time() - t
             first = self.after_wake
             text = strip_wake(raw, first)
-            addressed = first or bool(WAKE_RE.match(raw))
+            addressed = first or self.fresh or bool(WAKE_RE.match(raw))
             if first and len(text.split()) == 1 and u.voiced_s < ONE_WORD_S and not (STOP_RE.search(text) or parse(text)):
                 # One short word straight after the speaker woke is its own wake-word audio, however Whisper spelled it
                 # ("service", 2026-12-06): wait for the question instead of answering it.
                 text = ""
             if text:
-                self.after_wake = False
+                self.after_wake = self.fresh = False
             if talking_over and self.answering():
                 why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s) or (
                     "our own voice" if echo_of(text, self.said) else "")
@@ -394,6 +398,18 @@ class DeviceSession:
             why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s)
             if why:
                 self.log(f"(ignored: {raw!r}; {why})")
+                return
+            if addressed and conf < s.min_confidence:
+                # Whisper is guessing (soft speech: "Okay, sure. Don't forget to make it." at -1.42 for "turn off the
+                # kitchen lights", 2026-12-06): ask once rather than answer a guess.
+                if self.reasked:
+                    self.log(f"(not sure again: {raw!r}; confidence {conf:.2f}); giving up")
+                    await self.finish()
+                    return
+                self.reasked = True
+                self.log(f"(not sure: {raw!r}; confidence {conf:.2f}); asking again")
+                self.fresh = True  # the repeat counts as said to me
+                asyncio.create_task(self.say("Sorry, I didn't catch that."))  # say() marks itself as the answer
                 return
             if addressed:
                 self.followups = 0

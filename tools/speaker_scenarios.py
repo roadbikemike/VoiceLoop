@@ -1,7 +1,8 @@
 """Room-speaker scenarios end to end, without the founder: the real server (Whisper, Kokoro, Ollama, the radio skill,
 Opus) against a fake speaker that behaves like the patched xiaozhi firmware as measured on the real board:
   - its websocket handshake sends Host WITHOUT the port (2026-12-06);
-  - "Jarvis" is sent as its own audio first, then the question; the mic streams continuously;
+  - no wake-word audio and no "listen detect" (CONFIG_SEND_WAKE_WORD_DATA=n since 2026-12-06): the connection is the
+    wake, and the live mic starts right after it; the mic streams continuously;
   - on {"type": "notify"} it closes the conversation and fetches the audio_url over HTTP, as the notify player does;
   - on the next "Jarvis" it stops that stream and opens a new conversation.
 Voices: macOS `say`, through 16 kHz Opus, at the levels measured on the real speaker (~0.010; the other person 0.4x).
@@ -150,10 +151,9 @@ class Speaker:
                                       "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1,
                                                        "frame_duration": 60}}))
         assert json.loads((await ws.receive(timeout=15)).data)["type"] == "hello"
-        await ws.send_str(json.dumps({"type": "listen", "state": "detect", "text": "Jarvis"}))
         await ws.send_str(json.dumps({"type": "listen", "state": "start", "mode": "realtime"}))
-        wake = say("Jarvis")
-        queue = [wake, silence(0.8), *parts]
+        wake = np.zeros(0, np.float32)  # the wake word itself is not sent any more
+        queue = [silence(0.2), *parts]
         later = asyncio.Queue()
         done = {"v": False}
 

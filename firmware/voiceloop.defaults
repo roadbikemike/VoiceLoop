@@ -3,8 +3,11 @@
 # Echo cancellation on the speaker: it streams the mic continuously (realtime listening), even while talking.
 CONFIG_USE_AUDIO_PROCESSOR=y
 CONFIG_USE_DEVICE_AEC=y
-# Send the ~2 s of audio around "Jarvis" first: the Mac uses it so "Jarvis, what's the weather?" works in one breath.
-CONFIG_SEND_WAKE_WORD_DATA=y
+# Do NOT send the ~2 s of audio around "Jarvis" (2026-12-06): encoding it took ~330 ms every wake (serial log) and the
+# live mic only started after it, so the start of "Jarvis, turn off the kitchen lights" said in one breath was lost
+# ("Tishon Lights"). Off, the mic goes live ~70 ms after the wake (and the firmware plays its "ready" popup). The server
+# treats each new connection as the wake, since none is sent without it.
+CONFIG_SEND_WAKE_WORD_DATA=n
 # Keep listening for "Jarvis" while a session is open (listening / music playing): without this the speaker only hears
 # the wake word from idle, so the blue wake flash never fires once a conversation or music is going.
 CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y

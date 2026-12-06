@@ -35,7 +35,7 @@
 
 # --- speech ---
 # whisper = "mlx-community/whisper-large-v3-turbo"
-# whisper_hint = "Jarvis, play Christmas music. Play 80s rock. Stop the music. Turn it up. Turn it down. What's playing? Something else."    # words Whisper should expect ("" = off)
+# whisper_hint = ""    # words Whisper should expect, e.g. "Jarvis, play Christmas music. Stop the music." ("" = off; off: it made soft speech into "play.")
 # tts = "kokoro"    # kokoro or say
 # kokoro_voice = "af_heart"    # others: af_bella, af_nicole, am_adam, bf_emma, bm_george...
 # kokoro_speed = 1.0           # 1.0 normal; 1.1-1.2 brisker
@@ -52,6 +52,7 @@
 # followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
 # followup_level = 0.5    # a follow-up must be at least this loud vs the voice that woke it
 # followup_min_confidence = -1.0    # ...and Whisper at least this sure (avg log-prob; 0 = certain)
+# min_confidence = -1.0    # the words after "Jarvis" below this (Whisper guessing): "Sorry, I didn't catch that"
 # min_voiced_s = 0.3    # less speech than this in a clip = noise
 
 # --- storage ---
