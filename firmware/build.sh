@@ -10,6 +10,20 @@ TAG=v2.6.0
 for p in patches/*.patch; do
   git -C xiaozhi-esp32 apply --reverse --check "../$p" 2>/dev/null || git -C xiaozhi-esp32 apply "../$p"
 done
+# Spoken start-up messages (voice/*.ogg, Kokoro "af_heart" clips) go in with the other English sounds; the patch
+# above plays them. A changed clip makes the build re-glob the sound list and regenerate lang_config.h (which does not
+# depend on the .ogg files).
+for f in voice/*.ogg; do
+  cmp -s "$f" "xiaozhi-esp32/main/assets/locales/en-US/$(basename "$f")" \
+    || { cp "$f" xiaozhi-esp32/main/assets/locales/en-US/; touch xiaozhi-esp32/main/CMakeLists.txt; rm -f xiaozhi-esp32/main/assets/lang_config.h; }
+done
+# Patches to managed components (fetched by the first build, so they cannot be applied before it).
+# A fresh clone: run this script once (it stops here), then again.
+for p in patches/components/*.patch; do
+  if git -C xiaozhi-esp32 apply --reverse --check "../$p" 2>/dev/null; then :
+  elif git -C xiaozhi-esp32 apply --check "../$p" 2>/dev/null; then git -C xiaozhi-esp32 apply "../$p"
+  else echo "Component patch $p does not apply yet (components not fetched, or upstream changed)."; fi
+done
 if [ ! -f local.env ]; then
   echo "Create firmware/local.env (git-ignored) with the address the speaker reaches this Mac at:"
   echo '  OTA_URL=http://<this Mac IP>:8765/xiaozhi/ota/'

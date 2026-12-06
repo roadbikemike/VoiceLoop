@@ -33,7 +33,7 @@ Needs ESP-IDF `release/v6.1` in `~/esp/esp-idf` (~5.5 GB), then `firmware/local.
 
 ## Power
 The board can run from the UART cable alone for flashing and the LED test. For loud playback add a second cable to the
-**USB power** port (5 V / 2 A charger). Unverified whether the UART port alone powers it: if it does not boot, use both.
+**USB power** port (5 V / 2 A charger). Measured (founder, 2026-12-04): the UART port alone does NOT power it. Connect both.
 
 ## LED test after flashing (report what you see)
 - Boot: red steady, then blue fast blink while connecting, then off at idle.
@@ -45,3 +45,23 @@ The board can run from the UART cable alone for flashing and the LED test. For l
 ## Rules for Claude on the Linux box
 Flash and report only. Do not change the wake word, add alerts, or build the parked ideas without an explicit go
 (see the memory note "VoiceLoop: speaker first, then alerts"). Run the privacy scan before any push to the public repo.
+
+## Learned 2026-12-06 (first flash from Linux)
+- **Building on Linux works** with ESP-IDF v6.1, but under **Python 3.13**, not 3.15 (a package has no 3.15 wheel and needs gcc).
+  Put a `python3` -> `python3.13` symlink dir first on PATH (`~/esp/py313bin`). On a 7.6 GB box limit ninja to `-j2` (a
+  `ninja` wrapper in the same dir) or the build is OOM-killed (exit 137).
+- **Flashing `merged-binary.bin` wipes the saved Wi-Fi** (it spans the settings area between the partition table and
+  `otadata`, filling it with 0xFF). First flash: fine. To keep the Wi-Fi on later flashes, write only the app:
+  `esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x20000 build/xiaozhi.bin` (add
+  `0x800000 build/generated_assets.bin` if the sound/asset files changed). Measured 2026-12-06: the saved Wi-Fi survived this.
+- **Hidden (non-advertised) networks** were not supported by the stock firmware: it matches scan results by name and a
+  hidden network never appears. `patches/components/hidden-ssid.patch` falls back to connecting by name. Measured: joined a
+  hidden network and got an IP in about 7 s. In the setup page, tap the network-name field and type it.
+- **Spoken start-up messages**: `voice/*.ogg` (Kokoro `af_heart`, Opus-in-OGG 48 kHz mono) are copied in by `build.sh`;
+  `patches/voiceloop-announce.patch` plays "Jarvis is online." when the config request to the Mac succeeds, and "I can't reach
+  the server." on the first failed attempt. Measured: the online message plays after boot. The failure message is untested.
+- The speaker joins Wi-Fi first and only opens its WebSocket to the Mac at the first "Jarvis"; at boot the Mac sees only the
+  config request (log: `[device ...: sent its config]`).
+- **Mic gain**: `patches/voiceloop-mic-gain.patch` raises the ES7210 input gain from the stock 30 dB to 36 dB (one mic
+  channel; AGC and noise suppression are off). Result (founder, 2026-12-06): wake-word range improved "dramatically" (before: only within a few feet).
+  Not measured with numbers or checked for false triggers.

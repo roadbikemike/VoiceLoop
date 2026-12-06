@@ -1,0 +1,41 @@
+diff --git a/managed_components/78__esp-wifi-connect/wifi_station.cc b/managed_components/78__esp-wifi-connect/wifi_station.cc
+index 9dfe5b0..c3b0918 100644
+--- a/managed_components/78__esp-wifi-connect/wifi_station.cc
++++ b/managed_components/78__esp-wifi-connect/wifi_station.cc
+@@ -268,6 +268,27 @@ void WifiStation::HandleScanResult() {
+             StartScan();
+             return;
+         }
++        // VoiceLoop: a hidden (non-advertised) network never appears in scan results, so it
++        // cannot match above. Try each saved SSID by name instead: with the channel unknown,
++        // StartConnect() asks the driver for an all-channel scan, which probes for that SSID
++        // directly and finds hidden APs. If nothing answers, the disconnect handler falls
++        // back to the normal scan backoff.
++        for (const auto& item : ssid_list) {
++            WifiApRecord record = {
++                .ssid = item.ssid,
++                .password = item.password,
++                .channel = 0,
++                .authmode = WIFI_AUTH_OPEN,
++                .bssid = {0}
++            };
++            connect_queue_.push_back(record);
++        }
++        if (!connect_queue_.empty()) {
++            ESP_LOGI(TAG, "No AP in scan results, trying %d saved SSID(s) by name (hidden network?)",
++                     static_cast<int>(connect_queue_.size()));
++            StartConnect();
++            return;
++        }
+         ESP_LOGI(TAG, "No AP found, next scan in %d seconds", scan_current_interval_microseconds_ / 1000 / 1000);
+         esp_timer_start_once(timer_handle_, scan_current_interval_microseconds_);
+         UpdateScanInterval();
+@@ -306,7 +327,7 @@ void WifiStation::StartConnect() {
+         wifi_config.sta.channel = ap_record.channel;
+     }
+ 
+-    if (remember_bssid_) {
++    if (remember_bssid_ && ap_record.channel != 0) {  // VoiceLoop: no BSSID to pin on a by-name connect
+         // Explicit opt-in: pin to this exact AP (BSSID + channel) for the fastest
+         // reconnect. This intentionally disables roaming between same-SSID APs.
+         memcpy(wifi_config.sta.bssid, ap_record.bssid, 6);

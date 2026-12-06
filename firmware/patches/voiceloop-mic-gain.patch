@@ -1,0 +1,26 @@
+diff --git a/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc b/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
+index 1744030..2219c01 100644
+--- a/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
++++ b/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
+@@ -51,6 +51,11 @@ static const ili9341_lcd_init_cmd_t vendor_specific_init[] = {
+     {0, (uint8_t []){0}, 0xff, 0},
+ };
+ 
++// VoiceLoop: microphone gain in dB (ES7210: 0-37.5 in 3 dB steps). 30 was the stock value.
++#ifndef MIC_INPUT_GAIN_DB
++#define MIC_INPUT_GAIN_DB 36.0f
++#endif
++
+ class Esp32S3Korvo2V3Board : public WifiBoard {
+ private:
+     Button boot_button_;
+@@ -419,7 +424,8 @@ public:
+             AUDIO_CODEC_PA_PIN, 
+             AUDIO_CODEC_ES8311_ADDR, 
+             AUDIO_CODEC_ES7210_ADDR, 
+-            AUDIO_INPUT_REFERENCE);
++            AUDIO_INPUT_REFERENCE,
++            MIC_INPUT_GAIN_DB);  // VoiceLoop: the default 30 dB only heard "Jarvis" within a few feet
+         return &audio_codec;
+     }
+ 

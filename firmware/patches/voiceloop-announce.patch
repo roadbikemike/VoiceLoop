@@ -1,0 +1,27 @@
+diff --git a/main/application.cc b/main/application.cc
+index 5f5c620..6c1c5d8 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -388,8 +388,9 @@ void Application::HandleActivationDoneEvent() {
+ 
+     if (!has_error) {
+         Schedule([this]() {
+-            // Play the success sound to indicate the device is ready
+-            audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
++            // VoiceLoop: say "online" (a Kokoro clip) once Wi-Fi is up and the Mac's config request has
++            // succeeded, instead of the stock chime.
++            audio_service_.PlaySound(Lang::Sounds::OGG_VOICELOOP_ONLINE);
+         });
+     }
+ }
+@@ -513,7 +514,9 @@ void Application::CheckNewVersion() {
+                 alert_message_length >= static_cast<int>(sizeof(buffer))) {
+                 snprintf(buffer, sizeof(buffer), "%s", err.Message());
+             }
+-            Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
++            // VoiceLoop: say it once on the first failure (the stock tone repeats on later retries).
++            Alert(Lang::Strings::ERROR, buffer, "cloud_off",
++                  retry_count == 1 ? Lang::Sounds::OGG_VOICELOOP_NOSERVER : Lang::Sounds::OGG_EXCLAMATION);
+ 
+             ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
+                      retry_count, MAX_RETRY);
