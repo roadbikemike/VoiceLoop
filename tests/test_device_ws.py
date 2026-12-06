@@ -451,3 +451,24 @@ def test_chatter_without_jarvis_ends_the_conversation_after_two_answers(server, 
         return None
     run(srv, scenario)
     assert len(srv.assistant.llm.calls) == 3  # the wake turn and two follow-ups; the third follow-up is ignored
+
+
+def test_the_stream_url_has_the_server_port_even_when_the_speaker_sends_host_without_it(server, monkeypatch):
+    """2026-12-06 on the real speaker: the handshake's Host had no port, the URL went to :80 and the stream was never fetched."""
+    fake_av(monkeypatch)
+    srv = server(texts=["What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        h = headers(srv)
+        h["Host"] = "192.168.50.10"
+        ws = await client.ws_connect(device_ws.WS_PATH, headers=h)
+        await ws.send_str(json.dumps({"type": "hello", "version": 1, "transport": "websocket",
+                                      "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1,
+                                                       "frame_duration": 60}}))
+        await ws.receive(timeout=2)
+        await asyncio.to_thread(srv.assistant._players[device_ws.SOURCE_PREFIX + MAC].play, "http://radio.example/s", "T")
+        await _ask(ws)
+        note, _ = await notified(ws)
+        return note
+    note = run(srv, scenario)
+    assert note["audio_url"].startswith(f"http://192.168.50.10:{srv.s.device_port}/xiaozhi/radio/")

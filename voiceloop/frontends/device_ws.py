@@ -185,9 +185,11 @@ class DeviceServer:
     async def radio(self, request):
         """The stream the speaker was told to fetch (its notify message). Only a token we just issued works."""
         token = request.match_info["token"]
-        for music in self.music.values():
+        for did, music in self.music.items():
             if music.token and music.token == token:
+                self.log(f"[radio: speaker {did} fetched the stream ({request.headers.get('User-Agent', '?')})]")
                 return await music.serve(request, token, web)
+        self.log(f"[radio: refused a stream request from {request.remote} (no such token)]")
         return web.Response(status=404)
 
     async def ota(self, request):
@@ -218,7 +220,8 @@ class DeviceServer:
         old = self.sessions.get(did)
         if old:
             await old.close()
-        self.music[did].host = request.host
+        # The speaker's websocket handshake may send Host without the port (2026-12-06: the notify URL went to :80).
+        self.music[did].host = f"{request.host.rsplit(':', 1)[0] if not request.host.endswith(']') else request.host}:{self.s.device_port}"
         session = DeviceSession(self, ws, did)
         self.sessions[did] = session
         try:
