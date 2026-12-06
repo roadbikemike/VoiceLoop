@@ -1,6 +1,7 @@
 """What every voice front end (headset, room devices) uses to decide what to answer: Whisper noise and
 hallucination filters, the "someone else is talking" check, wake-word stripping, and the speech detector."""
 import re
+from difflib import SequenceMatcher
 
 import numpy as np
 
@@ -54,8 +55,27 @@ def not_for_me(text, voiced_s, level, conf, my_level, s, strict=False):
 WAKE_RE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?jarvis\b[\s,.!?;:-]*", re.I)
 
 
-def strip_wake(text):
-    return WAKE_RE.sub("", text, count=1).strip()
+WAKE_WORD, WAKE_SIMILAR, WAKE_ALONE = "jarvis", 0.75, 0.6
+
+
+def _letters(words):
+    return re.sub(r"[^a-z]", "", " ".join(words).lower())
+
+
+def strip_wake(text, after_wake=False):
+    """The question without the wake word in front of it. Right after the speaker woke (`after_wake`), the first
+    words are its own wake-word audio, which Whisper often spells wrong ("Jervis", "Garvis", "he's Jervis"):
+    those are dropped when they sound close enough to "jarvis" / "hey jarvis". Never used for follow-ups."""
+    out = WAKE_RE.sub("", text, count=1).strip()
+    if out != text.strip() or not after_wake:
+        return out
+    words = text.split()
+    if len(words) == 1 and SequenceMatcher(None, _letters(words), WAKE_WORD).ratio() >= WAKE_ALONE:
+        return ""  # one word right after waking: the wake word itself
+    for n, target in ((2, "hey" + WAKE_WORD), (1, WAKE_WORD)):
+        if len(words) >= n and SequenceMatcher(None, _letters(words[:n]), target).ratio() >= WAKE_SIMILAR:
+            return " ".join(words[n:]).lstrip(" ,.!?;:-")
+    return out
 
 
 class VAD:

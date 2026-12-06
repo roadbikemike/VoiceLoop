@@ -18,6 +18,18 @@ UNITS = {"f": "Fahrenheit", "c": "Celsius"}
 # ("Apt 4F" has neither, so it is left alone)
 BARE_UNIT = re.compile(r"(?<![\w.-])(\d+\.\d+\s?|\d+ )([FC])"
                        r"(?=\s*(?:[.,;:!?)]|$|\s(?:and|or|but|outside|inside|now|today|tonight|tomorrow|out|right)\b))")
+# "61F", "-5F", "53F": the model's own shorthand, an F straight after a 2-3 digit number. Not after a word that makes it a
+# label ("Apt 12F", "Seat 23F", "Row 14F"): a short guard list, since an address and a temperature look the same.
+GLUED_F = re.compile(r"(?<![\w.$-])(-\d{1,3}|\d{2,3})F(?![\w-])", re.I)
+LABELS = re.compile(r"\b(apt|apartment|unit|suite|room|seat|row|gate|floor|flight|terminal|section|rm|ste)\s$", re.I)
+
+
+def _glued_f(m):
+    if LABELS.search(m.string[:m.start()]):
+        return m.group(0)
+    return f"{m.group(1)} degrees Fahrenheit"
+
+
 DEGREES = re.compile(r"(\d)(?:\s*[°º]\s*([FC])?|(\s*degrees?)\s+([FC]))(?![\w])", re.I)
 
 
@@ -276,6 +288,7 @@ RULES = [
     (ADDRESS, _address),
     (STATE_ZIP, _state),
     (DEGREES, _degrees),
+    (GLUED_F, _glued_f),
     (BARE_UNIT, _bare_unit),
     (US_PHONE, _us),
     (INTL_PHONE, _intl),

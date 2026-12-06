@@ -214,6 +214,11 @@ class Assistant:
         now, volume(delta)."""
         self._players[source] = player
 
+    def remove_player(self, source, player):
+        """A front end's connection ended. Only if `player` is still the one registered (a reconnect may have replaced it)."""
+        if self._players.get(source) is player:
+            del self._players[source]
+
     def notify(self, notice: Notice):
         targets = [self._notifiers[notice.source]] if notice.source in self._notifiers else \
             list(self._notifiers.values())

@@ -49,6 +49,12 @@ def test_ordinary_numbers_are_left_alone(text):
     ("High 40 F, low 28 F.", "High 40 degrees Fahrenheit, low 28 degrees Fahrenheit."),
     ("It is 44.5F now.", "It is 44.5 degrees Fahrenheit now."),
     ("Apt 4F is upstairs.", "Apt 4F is upstairs."),
+    ("It is currently 61F in Springfield.", "It is currently 61 degrees Fahrenheit in Springfield."),
+    ("Expect a high of 53F with light rain.", "Expect a high of 53 degrees Fahrenheit with light rain."),
+    ("Lows near -5F tonight.", "Lows near -5 degrees Fahrenheit tonight."),
+    ("Apt 12F is upstairs.", "Apt 12F is upstairs."),
+    ("Seat 23F is a window.", "Seat 23F is a window."),
+    ("The F-150 is for sale.", "The F-150 is for sale."),
     ("A 90 degree angle.", "A 90 degree angle."),
 ])
 def test_temperature_units_are_said_in_full(text, said):
