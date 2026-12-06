@@ -7,8 +7,11 @@ cd "$(dirname "$0")"
 TAG=v2.6.0
 [ -d xiaozhi-esp32 ] || git clone -q -b "$TAG" --depth 1 https://github.com/78/xiaozhi-esp32.git
 # VoiceLoop patches (applied once; skipped when already in the checkout)
+# Applied in name order, each only if it applies cleanly right now. No reverse-check: a later patch can edit a file an
+# earlier one created, and then the earlier one fails its reverse-check although it is applied.
 for p in patches/*.patch; do
-  git -C xiaozhi-esp32 apply --reverse --check "../$p" 2>/dev/null || git -C xiaozhi-esp32 apply "../$p"
+  if git -C xiaozhi-esp32 apply --check "../$p" 2>/dev/null; then git -C xiaozhi-esp32 apply "../$p"
+  else echo "patch $p: already applied (or does not apply)"; fi
 done
 # Spoken start-up messages (voice/*.ogg, Kokoro "af_heart" clips) go in with the other English sounds; the patch
 # above plays them. A changed clip makes the build re-glob the sound list and regenerate lang_config.h (which does not

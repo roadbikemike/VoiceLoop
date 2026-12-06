@@ -5,3 +5,6 @@ CONFIG_USE_AUDIO_PROCESSOR=y
 CONFIG_USE_DEVICE_AEC=y
 # Send the ~2 s of audio around "Jarvis" first: the Mac uses it so "Jarvis, what's the weather?" works in one breath.
 CONFIG_SEND_WAKE_WORD_DATA=y
+# Keep listening for "Jarvis" while a session is open (listening / music playing): without this the speaker only hears
+# the wake word from idle, so the blue wake flash never fires once a conversation or music is going.
+CONFIG_WAKE_WORD_DETECTION_IN_LISTENING=y

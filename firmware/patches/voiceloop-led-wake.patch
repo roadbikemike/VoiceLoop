@@ -1,0 +1,103 @@
+diff --git a/main/application.cc b/main/application.cc
+index 6c1c5d8..33b45cd 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -948,6 +948,7 @@ void Application::HandleWakeWordDetectedEvent() {
+     auto state = GetDeviceState();
+     auto wake_word = audio_service_.GetLastWakeWord();
+     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
++    Board::GetInstance().GetLed()->OnWakeWord();  // VoiceLoop: blue flash, whatever the state (music playing too)
+ 
+     if (state == kDeviceStateIdle) {
+         BeginWakeWordInvoke(wake_word);
+diff --git a/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h b/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h
+index 02d8dc0..f06a1b3 100644
+--- a/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h
++++ b/main/boards/espressif/esp32-s3-korvo-2-v3.0/korvo2_led.h
+@@ -9,6 +9,7 @@
+ //   red slow blink   no Wi-Fi / Wi-Fi setup
+ //   red on           starting up, fatal error
+ //   off              idle
++//   blue flash x3    the wake word was just heard (any state; then back to the state above)
+ #ifndef _KORVO2_LED_H_
+ #define _KORVO2_LED_H_
+ 
+@@ -36,9 +37,26 @@ public:
+         args.arg = this;
+         args.name = "korvo2_led";
+         esp_timer_create(&args, &timer_);
++        esp_timer_create_args_t flash_args = {};
++        flash_args.callback = [](void* self) { static_cast<Korvo2Led*>(self)->FlashStep(); };
++        flash_args.arg = this;
++        flash_args.name = "korvo2_flash";
++        esp_timer_create(&flash_args, &flash_timer_);
+         Show(0, 0, 0);
+     }
+ 
++    // The wake word was heard: three quick blue flashes, then the state's own pattern again. Red is left alone.
++    void OnWakeWord() override {
++        if (expander_ == nullptr || flash_timer_ == nullptr) {
++            return;
++        }
++        esp_timer_stop(flash_timer_);
++        std::lock_guard<std::mutex> lock(mutex_);
++        flash_left_ = kFlashSteps;
++        Write();
++        esp_timer_start_periodic(flash_timer_, kFlashStepMs * 1000ULL);
++    }
++
+     void OnStateChanged() override {
+         auto& app = Application::GetInstance();
+         switch (app.GetDeviceState()) {
+@@ -83,6 +101,10 @@ private:
+ 
+     esp_io_expander_handle_t expander_ = nullptr;
+     esp_timer_handle_t timer_ = nullptr;
++    esp_timer_handle_t flash_timer_ = nullptr;
++    static constexpr int kFlashSteps = 5;    // blue on, off, on, off, on (an odd count ends on "on")
++    static constexpr int kFlashStepMs = 80;
++    int flash_left_ = 0;                     // > 0 while flashing; odd = blue on, even = blue off
+     std::mutex mutex_;
+     uint32_t steady_ = 0, blink_ = 0;
+     bool blink_on_ = false;
+@@ -105,6 +127,17 @@ private:
+         }
+     }
+ 
++    void FlashStep() {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (flash_left_ > 0) {
++            flash_left_--;
++        }
++        Write();  // with flash_left_ at 0 this restores the state's own pattern
++        if (flash_left_ == 0) {
++            esp_timer_stop(flash_timer_);
++        }
++    }
++
+     void Toggle() {
+         std::lock_guard<std::mutex> lock(mutex_);
+         blink_on_ = !blink_on_;
+@@ -113,6 +146,9 @@ private:
+ 
+     void Write() {  // caller holds mutex_
+         uint32_t on = steady_ | (blink_on_ ? blink_ : 0);
++        if (flash_left_ > 0) {  // the wake-word flash overrides blue only
++            on = (on & kRed) | ((flash_left_ % 2 == 1) ? kBlue : 0);
++        }
+         uint32_t off = (kRed | kBlue) & ~on;
+         if (on) {
+             esp_io_expander_set_level(expander_, on, 1);
+diff --git a/main/led/led.h b/main/led/led.h
+index 251fd6a..5dcf2a5 100644
+--- a/main/led/led.h
++++ b/main/led/led.h
+@@ -6,6 +6,8 @@ public:
+     virtual ~Led() = default;
+     // Set the led state based on the device state
+     virtual void OnStateChanged() = 0;
++    // VoiceLoop: the wake word was just heard (in any state). Default: nothing.
++    virtual void OnWakeWord() {}
+ };
+ 
+ 
