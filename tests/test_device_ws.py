@@ -528,3 +528,23 @@ def test_stop_music_over_an_answer_reaches_the_radio(server, monkeypatch):
     # the radio skill is not loaded in this fixture (skills=[]): what matters is that the words went on to be answered
     run(srv, scenario)
     assert any(c for c in srv.assistant.llm.calls)
+
+
+def test_a_finished_command_closes_the_conversation_at_once(server, monkeypatch):
+    """2026-12-06: the speaker stayed open after "stop the music" and answered a child talking nearby."""
+    from voiceloop.core import Reply
+    srv = server(texts=["Stop the music."], replies=["x"])
+    srv.s.followup_s = 30.0  # the normal follow-up window would keep it open far longer than this test waits
+
+    def handle(text, conv, think=False, cancel=None, on_sentence=None):
+        on_sentence("Okay.")
+        on_sentence(None)
+        return Reply(text="Okay.", handled_by="command:radio")
+    monkeypatch.setattr(srv.assistant, "handle", handle)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await _ask(ws)
+        await collect(ws, timeout=3.0)
+        return await collect(ws, until_stops=99, timeout=1.5)  # far less than followup_s: it is closed for us
+    assert "closed" in kinds(run(srv, scenario))

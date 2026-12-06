@@ -440,6 +440,12 @@ class DeviceSession:
             if not self.ws.closed and not self.stop_ev.is_set():
                 await self.music.resume(self)
         reply = result.get("r")
+        if reply and reply.handled_by.startswith("command:") and not interrupted and not self.ws.closed:
+            # A one-shot command (stop the music, a timer, lights) is done: close once it has been said, so the room
+            # (a child talking nearby) is not answered as a follow-up. "Jarvis" starts the next one.
+            await asyncio.sleep(max(0.0, self.play_until - time.time()) + 0.3)
+            self.log("command done; closing the conversation")
+            asyncio.create_task(self.finish())
         if reply:
             to_audio = first - u.last_voice_at if first else None
             self.log(f"[speech-to-text {stt_s:.2f}s | model first word {reply.first_word_s or 0:.2f}s | your last "
