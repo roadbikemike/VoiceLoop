@@ -712,6 +712,10 @@ def main():
     tts.warm()
     server = DeviceServer(s, assistant, stt, tts)
     assistant.start()
+    # Telegram runs here, in the one process with the assistant (2026-12-07: under the launchd service nothing else
+    # started it, so messages to the bot went unanswered). The headset joining this assistant does not start it.
+    from .telegram_bridge import start as start_telegram
+    start_telegram(assistant, log=assistant.log)
     if s.keep_warm_min > 0:
         threading.Thread(target=keep_warm, args=(server, assistant, stt, tts, s.keep_warm_min, assistant.log),
                          daemon=True).start()

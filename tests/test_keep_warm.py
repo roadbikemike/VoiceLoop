@@ -90,3 +90,30 @@ def test_paused_while_the_model_bench_runs(tmp_path, monkeypatch):
     old = time.time() - 7 * 3600  # a crashed bench's lock is ignored
     os.utime(lock, (old, old))
     assert warm_once(Srv(), Step(), stt, Step(), print) is not None and stt.calls == 1
+
+
+def test_the_speaker_server_starts_the_telegram_listener(monkeypatch):
+    """2026-12-07: under the launchd service the speaker server was the only process and nothing started Telegram,
+    so messages to the bot went unanswered. main() must start it, once, with the assistant it serves."""
+    import sys
+    import types
+    from voiceloop import config
+    from voiceloop.frontends import device_ws, telegram_bridge
+
+    class Thing:
+        def __init__(self, *a, **k):
+            self.settings = config.Settings(keep_warm_min=0)
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    started = []
+    monkeypatch.setattr(config, "load", lambda: config.Settings(keep_warm_min=0, device_ids=["x"]))
+    monkeypatch.setattr(device_ws, "Assistant", Thing)
+    monkeypatch.setattr(device_ws, "DeviceServer", Thing)
+    monkeypatch.setattr(device_ws.web, "run_app", lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "voiceloop.speech.stt", types.SimpleNamespace(STT=Thing))
+    monkeypatch.setitem(sys.modules, "voiceloop.speech.tts", types.SimpleNamespace(TTS=Thing))
+    monkeypatch.setattr(telegram_bridge, "start", lambda assistant, log=print: started.append(assistant))
+    monkeypatch.setattr(sys, "argv", ["device_ws"])
+    device_ws.main()
+    assert len(started) == 1 and isinstance(started[0], Thing)
