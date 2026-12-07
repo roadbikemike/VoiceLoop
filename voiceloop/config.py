@@ -41,6 +41,8 @@ class Settings:
     keep_warm_min: float = 5          # room-speaker server: refresh Whisper, the voice and the model every N minutes so the
                                       # Mac doesn't swap them out while idle (8 s + 20 s first answer, 2026-12-07); 0 = off
     device_reports_file: str = os.path.join(HERE, "data", "device_reports.json")  # each speaker's last start-up report (firmware, Wi-Fi), for "speaker status"; "" = off
+    voice_level: float = 1.0          # room speakers: answers this loud (0.6 = a bit over half); music has its own level
+    music_levels_file: str = os.path.join(HERE, "data", "music_levels.json")  # each speaker's music level, kept across restarts; "" = off
     device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech
     whisper: str = "mlx-community/whisper-large-v3-turbo"
@@ -101,7 +103,7 @@ def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
     if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
         s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
     for name in ("ha_token_file", "device_secret_file", "mcp_key_file", "telegram_env", "speaker_metrics_file",
-                 "device_reports_file"):
+                 "device_reports_file", "music_levels_file"):
         if getattr(s, name) and not os.path.isabs(getattr(s, name)):
             setattr(s, name, os.path.join(HERE, getattr(s, name)))
     return s

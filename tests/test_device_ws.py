@@ -62,6 +62,7 @@ def server(settings, tmp_path):
         settings.device_secret_file = str(tmp_path / "secret.txt")
         settings.speaker_metrics_file = str(tmp_path / "metrics.jsonl")
         settings.device_reports_file = str(tmp_path / "reports.json")
+        settings.music_levels_file = str(tmp_path / "music_levels.json")
         settings.silence_ms, settings.no_speech_s, settings.followup_s = 400, 1.0, 1.0
         a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies)), log=lambda m: None, skills=[])
         logs = []
@@ -571,6 +572,24 @@ def test_a_guess_is_not_answered_it_asks_again_and_answers_the_repeat(server):
     assert kinds(second)[0] == "stt:What time is it?" and len(srv.assistant.llm.calls) == 1
 
 
+def test_noise_right_after_waking_does_not_let_a_guess_through(server):
+    """2026-12-07: "Jarvis" came as its own clip, Whisper made "We'll be right back." of it and it was dropped as noise;
+    the soft request after it ("my kitchen lights", -1.84) was then answered: the dropped clip had used up "said to me",
+    so the guess check was skipped. A clip thrown out as noise must leave it in place."""
+    srv = server(texts=[("We'll be right back.", -1.5), ("my kitchen lights", -1.84)], replies=["x"])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await ws.send_str(json.dumps({"type": "listen", "state": "detect", "text": "Jarvis"}))
+        await send_audio(ws, np.concatenate([speech(0.2), silence(0.6)]))
+        await collect(ws, timeout=0.3)  # the test server gives up after 1 s without a question
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]))
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert srv.assistant.llm.calls == [] and "tts:start" in kinds(got), (kinds(got), srv.logs)
+    assert any("not sure: 'my kitchen lights'" in line for line in srv.logs), srv.logs
+
+
 def test_without_wake_word_audio_the_first_words_are_answered_and_count_as_addressed(server):
     """Firmware with CONFIG_SEND_WAKE_WORD_DATA=n (2026-12-06) sends no "listen detect" and no wake-word audio: the
     connection itself is the wake. The first words are a question to me, not a follow-up."""
@@ -904,3 +923,29 @@ def test_jarvis_over_an_answer_is_a_new_wake(server):
     asked = [c[-1]["content"] if isinstance(c, list) else c for c in srv.assistant.llm.calls]
     assert len(srv.assistant.llm.calls) == 4, asked  # not "Jervis."
     assert "stt:What's your Wi-Fi?" in kinds(got)
+
+
+def test_the_music_level_is_kept_across_a_restart(tmp_path):
+    """2026-12-07: "turn it down" was forgotten at every server restart; the music came back at 0.50."""
+    from voiceloop.frontends.device_music import START_LEVEL, DeviceMusic
+    path = str(tmp_path / "music_levels.json")
+    first = DeviceMusic("aa", log=lambda s: None, levels_file=path)
+    assert first.level == START_LEVEL
+    first.volume(-0.15)
+    DeviceMusic("bb", log=lambda s: None, levels_file=path).volume(0.2)
+    again = DeviceMusic("aa", log=lambda s: None, levels_file=path)  # the server restarted
+    assert again.level == 0.35
+    assert DeviceMusic("bb", log=lambda s: None, levels_file=path).level == 0.7  # each speaker its own
+    assert DeviceMusic("aa", log=lambda s: None).level == START_LEVEL  # "" = off
+    with open(path, "w") as f:
+        f.write("not json")
+    assert DeviceMusic("aa", log=lambda s: None, levels_file=path).level == START_LEVEL  # unreadable: the default
+
+
+def test_the_voice_level_turns_answers_down_but_not_the_music(server):
+    """2026-12-07: answers were loud with the speaker in its enclosure; voice_level lowers them alone."""
+    srv = server()
+    full = np.max(np.abs(srv.voice("Noon.")))
+    srv.s.voice_level = 0.5
+    assert full > 0 and abs(np.max(np.abs(srv.voice("Noon."))) - full * 0.5) < 1e-6
+    assert srv.music[MAC].level == 0.5  # the music level is its own

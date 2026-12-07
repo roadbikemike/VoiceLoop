@@ -321,3 +321,42 @@ def test_a_before_llm_reply_ends_the_turn_without_the_model(settings):
     r = a.handle("up.", a.conversation("t"), on_sentence=said.append)
     assert (r.text, r.handled_by, said) == ("Done.", "command:acts", ["Done."])
     assert not getattr(llm, "calls", [])
+
+
+def test_events_and_turn_timing(tmp_path):
+    from voiceloop.db import DB
+    from voiceloop.core import Assistant
+    a = Assistant.__new__(Assistant)
+    import queue, threading
+    a.db = DB(str(tmp_path / "t.db"))
+    a._events, a._events_lock, a._events_thread = queue.Queue(maxsize=1000), threading.Lock(), None
+    a.event("wake_no_speech", None, "", "speaker")
+    a.event("error", 1.5, "boom", "speaker")
+    a.flush_events()
+    rows = a.db.query("SELECT kind, value, detail, source FROM events ORDER BY id")
+    assert [r["kind"] for r in rows] == ["wake_no_speech", "error"]
+    assert rows[1]["value"] == 1.5 and rows[1]["source"] == "speaker"
+    cols = {r["name"] for r in a.db.query("PRAGMA table_info(turns)")}
+    assert {"llm_s", "tool_s", "rounds", "level", "noise", "confidence", "voiced_s"} <= cols
+
+
+def test_event_never_raises_when_db_is_closed(tmp_path):
+    from voiceloop.db import DB
+    from voiceloop.core import Assistant
+    import queue, threading
+    a = Assistant.__new__(Assistant)
+    a.db = DB(str(tmp_path / "t.db"))
+    a._events, a._events_lock, a._events_thread = queue.Queue(maxsize=1000), threading.Lock(), None
+    a.db.close()
+    a.event("error", None, "x")
+    a.flush_events()  # dropped silently
+
+
+def test_turn_records_model_and_tool_time(make):
+    a, llm = make([[("add", {"a": 2, "b": 3})], "It is 5."])
+    r = a.handle("what is 2 plus 3", a.conversation("chat"))
+    row = a.db.one("SELECT llm_s, tool_s, rounds FROM turns WHERE id = ?", (r.turn_id,))
+    assert row["rounds"] == 2 and row["llm_s"] >= 0 and row["tool_s"] >= 0
+    a2, _ = make(["hello"])
+    r2 = a2.handle("hi", a2.conversation("chat"))
+    assert a2.db.one("SELECT rounds FROM turns WHERE id = ?", (r2.turn_id,))["rounds"] == 1

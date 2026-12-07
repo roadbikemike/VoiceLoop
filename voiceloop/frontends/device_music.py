@@ -10,6 +10,8 @@ after the answer the music resumes (at a new volume or station if asked); "stop"
 Registered as the speaker's player (`assistant.add_player(source, DeviceMusic(...))`), so the radio skill works
 unchanged: play(url, name), stop(), playing, now, volume(delta). One DeviceMusic per speaker, kept across connections."""
 import asyncio
+import json
+import os
 import queue
 import secrets
 import struct
@@ -154,8 +156,9 @@ def decode_station(url, name, put, stop, log):
 
 
 class DeviceMusic:
-    def __init__(self, did, log=print, level=START_LEVEL):
-        self.did, self.log, self.level = did, log, level
+    def __init__(self, did, log=print, level=START_LEVEL, levels_file=""):
+        self.did, self.log, self.level, self.levels_file = did, log, level, levels_file
+        self.level = self._saved_levels().get(did, level)  # the level last set, kept across restarts (2026-12-07)
         self.url = self.now = None
         self.on = False        # music is wanted: playing now, or waiting to resume after an answer
         self.dirty = False     # play/volume changed since the stream was last started
@@ -185,7 +188,28 @@ class DeviceMusic:
     def volume(self, delta):
         self.level = min(1.0, max(0.05, self.level + delta))
         self.dirty = True
+        self._save_level()
         return self.level
+
+    def _saved_levels(self):
+        try:
+            with open(self.levels_file) as f:
+                return {k: min(1.0, max(0.05, float(v))) for k, v in json.load(f).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}  # none saved yet ("" = off), or unreadable: the default level
+
+    def _save_level(self):
+        if not self.levels_file:
+            return
+        levels = self._saved_levels()
+        levels[self.did] = round(self.level, 3)
+        try:
+            tmp = self.levels_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(levels, f)
+            os.replace(tmp, self.levels_file)
+        except OSError as e:
+            self.log(f"[radio: could not save the music level: {e}]")
 
     # ----- the speaker's side -----
     async def resume(self, session):

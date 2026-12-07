@@ -34,6 +34,8 @@
 # speaker_metrics_file = "data/speaker_metrics.jsonl"    # per utterance: level, noise, confidence, what was heard, outcome (no audio); "" = off
 # keep_warm_min = 5    # room-speaker server: refresh Whisper, the voice and the model every N minutes while idle; 0 = off
 # device_reports_file = "data/device_reports.json"    # each speaker's last start-up report (firmware, Wi-Fi), for "speaker status"; "" = off
+# voice_level = 1.0    # room speakers: how loud answers are (0.6 = a bit over half); the music has its own level
+# music_levels_file = "data/music_levels.json"    # each speaker's music level ("turn it down"), kept across restarts; "" = off
 # device_secret_file = "data/device_secret.txt"    # made on first run; device tokens are derived from it
 
 # --- speech ---

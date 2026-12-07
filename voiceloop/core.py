@@ -10,6 +10,7 @@ sentence by sentence -> after_turn hooks in the background. Every turn is logged
 """
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -66,6 +67,9 @@ class Reply:
     first_word_at: float | None = None
     tools: list = field(default_factory=list)
     interrupted: bool = False
+    llm_s: float | None = None   # time spent waiting on the model (all rounds, thinking included)
+    tool_s: float | None = None  # time spent in tools
+    rounds: int | None = None    # model calls this turn
 
 
 class Conversation:
@@ -186,6 +190,7 @@ class Assistant:
             db = DB(self.settings.db_path)
             import_legacy(db, log=log)  # old memory.json / timers.json / turns.csv, once
         self.db = db
+        self._events, self._events_lock, self._events_thread = queue.Queue(maxsize=1000), threading.Lock(), None
         self.llm = llm or LLM(self.settings.model, self.settings.ollama_url, self.settings.num_ctx)
         self.log = log
         self._notifiers = {}  # source -> function(Notice)
@@ -363,6 +368,14 @@ class Assistant:
             With a deadline, thinking that runs past it is cut off (the text is then empty)."""
             full, calls, notes = "", [], ""
             stream = self.llm.stream(messages, specs, think)
+            reply.rounds = (reply.rounds or 0) + 1
+            began = time.time()
+            try:
+                return consume(stream, deadline, full, calls, notes)
+            finally:
+                reply.llm_s = (reply.llm_s or 0.0) + time.time() - began
+
+        def consume(stream, deadline, full, calls, notes):
             for kind, value in stream:
                 if turn.cancel is not None and turn.cancel.is_set():
                     stream.close()
@@ -427,6 +440,8 @@ class Assistant:
                     result = tools[name].fn(**args) if name in tools else f"Unknown tool {name}."
                 except Exception as e:
                     result = f"{name} failed: {e}"
+                    self.event("tool_error", None, f"{name}: {type(e).__name__}: {e}"[:300], conv.source)
+                reply.tool_s = (reply.tool_s or 0.0) + time.time() - started
                 self.log(f"[{name}: {json.dumps(args)}] ({time.time() - started:.1f}s)")
                 conv.history.append({"role": "tool", "tool_name": name, "content": str(result)})
                 turn.tools_used.append(name)
@@ -457,10 +472,10 @@ class Assistant:
     def _finish(self, turn, reply):
         reply.tools = list(turn.tools_used)
         reply.turn_id = self.db.run(
-            "INSERT INTO turns (conversation_id, at, model, heard, reply, handled_by, tools, first_word_s) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO turns (conversation_id, at, model, heard, reply, handled_by, tools, first_word_s, "
+            "llm_s, tool_s, rounds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (turn.conversation.id, now_text(), self.settings.model, turn.text, reply.text, reply.handled_by,
-             ",".join(reply.tools), reply.first_word_s))
+             ",".join(reply.tools), reply.first_word_s, reply.llm_s, reply.tool_s, reply.rounds))
         for s in self.skills:  # background: learning facts must never delay the answer
             threading.Thread(target=self._after, args=(s, turn, reply), daemon=True).start()
         return reply
@@ -473,11 +488,40 @@ class Assistant:
 
     def record(self, reply, **metrics):
         """Front ends add what only they know (wake score, speech-to-text time, time to first audio)."""
-        allowed = {"wake_score", "stt_s", "to_audio_s", "interrupted_by"}
+        allowed = {"wake_score", "stt_s", "to_audio_s", "interrupted_by", "level", "noise", "confidence", "voiced_s"}
         cols = {k: v for k, v in metrics.items() if k in allowed and v is not None}
         if cols and reply.turn_id:
             self.db.run(f"UPDATE turns SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
                         (*cols.values(), reply.turn_id))
+
+    def event(self, kind, value=None, detail="", source=""):
+        """Note something that is not a turn (a wake with no speech, an error). Never blocks and never raises:
+        the write happens on a background thread, and a failed write is dropped."""
+        try:
+            self._events.put_nowait((now_text(), source, kind, value, str(detail)))
+        except Exception:
+            return
+        with self._events_lock:
+            if self._events_thread is None:
+                self._events_thread = threading.Thread(target=self._write_events, daemon=True)
+                self._events_thread.start()
+
+    def _write_events(self):
+        while True:
+            row = self._events.get()
+            try:
+                if row is not None:
+                    self.db.run("INSERT INTO events (at, source, kind, value, detail) VALUES (?, ?, ?, ?, ?)", row)
+            except Exception:
+                pass  # logging must never hurt a turn
+            finally:
+                self._events.task_done()
+
+    def flush_events(self, timeout=5.0):
+        """Wait for queued events to be written (tests, shutdown)."""
+        end = time.time() + timeout
+        while self._events.unfinished_tasks and time.time() < end:
+            time.sleep(0.01)
 
     def log_missed_wake(self, source, wake_score):
         """The wake word fired but nobody spoke: logged so false wakes can be counted."""

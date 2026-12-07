@@ -157,7 +157,7 @@ class DeviceServer:
         self.music = {}     # device id -> DeviceMusic: kept across connections (the music plays while none is open)
         for d in self.allowed:
             assistant.add_notifier(SOURCE_PREFIX + d, functools.partial(self.deliver, d))
-            self.music[d] = DeviceMusic(d, log=self.log)
+            self.music[d] = DeviceMusic(d, log=self.log, levels_file=settings.music_levels_file)
             assistant.add_player(SOURCE_PREFIX + d, self.music[d])
         self.source_prefix = SOURCE_PREFIX
         self.reports = Reports(settings.device_reports_file)  # each speaker's last start-up report (diagnostics)
@@ -248,6 +248,12 @@ class DeviceServer:
                 del self.sessions[did]
         return ws
 
+    def voice(self, text):
+        """The spoken text at the speaker's rate, at voice_level (2026-12-07: answers were loud next to the music;
+        music has its own level, chimes keep theirs)."""
+        pcm, sr = self.tts.synthesize(text)
+        return resample(pcm, sr, DOWN_RATE) * self.s.voice_level
+
     def deliver(self, did, notice):
         """A timer or reminder set on this speaker (runs on the timer thread)."""
         session = self.sessions.get(did)
@@ -256,7 +262,7 @@ class DeviceServer:
             # idle and playing music: said inside the music stream (a station that dropped, a timer)
             try:
                 parts = ([chime(DOWN_RATE)] if notice.alarm else []) + \
-                        ([resample(*self.tts.synthesize(notice.text), DOWN_RATE)] if speaks(notice) else [])
+                        ([self.voice(notice.text)] if speaks(notice) else [])
                 if music.announce(np.concatenate(parts)):
                     self.log(f"[device {did}: said in the music stream: {notice.text}]")
                     return
@@ -292,6 +298,7 @@ class DeviceSession:
         self.music = server.music[did]
         self.after_wake = False  # the next words may start with the speaker's own wake-word audio (old firmware)
         self.fresh = True        # the next words are said to me: a connection only opens after "Jarvis"
+        self.spoke = False       # an answer was given on this connection (else a quiet close is a wake with no speech)
         self.followups = 0       # answers in a row to speech that did not start with "Jarvis"
         self.tried_resume = False
         self.reasked = False     # already said "Sorry, I didn't catch that" once in this conversation
@@ -398,6 +405,8 @@ class DeviceSession:
                 continue
             if time.time() > self.deadline:
                 self.log("conversation over (quiet)")
+                if not self.spoke:  # woke, then nothing usable was said: counts false wakes
+                    self.srv.assistant.event("wake_no_speech", None, "", self.source)
                 await self.finish()
                 return
 
@@ -429,8 +438,6 @@ class DeviceSession:
                 # One short word straight after the speaker woke is its own wake-word audio, however Whisper spelled it
                 # ("service", 2026-12-06): wait for the question instead of answering it.
                 text = ""
-            if text:
-                self.after_wake = self.fresh = False
             if talking_over and self.answering():
                 why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s) or (
                     "our own voice" if echo_of(text, self.said) else "")
@@ -438,6 +445,7 @@ class DeviceSession:
                     self.log(f"(ignored while answering: {raw!r}; {why})")
                     self.metric(u, "ignored while answering")
                     return
+                self.after_wake = self.fresh = False
                 self.log(f"interrupted by {text!r}")
                 await self._stop_answer()
                 if STOP_RE.search(text) and len(text.split()) <= 3 and not (self.music.on and parse(text)):  # "stop music" is the radio's
@@ -453,7 +461,8 @@ class DeviceSession:
             if why:
                 self.log(f"(ignored: {raw!r}; {why})")
                 self.metric(u, "ignored")
-                return
+                return  # "said to me" stays for the next clip (2026-12-07: noise right after "Jarvis" used it up)
+            self.after_wake = self.fresh = False
             if addressed and conf < s.min_confidence:
                 # Whisper is guessing (soft speech: "Okay, sure. Don't forget to make it." at -1.42 for "turn off the
                 # kitchen lights", 2026-12-06): ask once rather than answer a guess.
@@ -500,10 +509,12 @@ class DeviceSession:
                                                         cancel=self.cancel, on_sentence=put)
             except Exception as e:  # Ollama down, search failed...: say so, keep the connection
                 self.log(f"error: {type(e).__name__}: {e}")
+                self.srv.assistant.event("error", None, f"{type(e).__name__}: {e}"[:300], self.source)
                 put("Sorry, something went wrong.")
             finally:
                 put(None)
 
+        self.spoke = True
         await self.send_json({"type": "stt", "text": text})
         await self.send_json({"type": "tts", "state": "start"})
         threading.Thread(target=work, daemon=True).start()
@@ -529,7 +540,9 @@ class DeviceSession:
             self.log(f"[speech-to-text {stt_s:.2f}s | model first word {reply.first_word_s or 0:.2f}s | your last "
                      f"word -> voice sent {to_audio or 0:.2f}s{' | interrupted' if interrupted else ''}]")
             self.srv.assistant.record(reply, stt_s=stt_s, to_audio_s=to_audio,
-                                      interrupted_by="talking over" if interrupted else None)
+                                      interrupted_by="talking over" if interrupted else None,
+                                      level=u.level, noise=getattr(u, "noise", None),
+                                      confidence=getattr(u, "conf", None), voiced_s=u.voiced_s)
 
     async def say(self, text, alarm=False, speak=True):
         """Say something unprompted (a timer ringing) once any answer has finished: the alarm sound first if it is
@@ -574,8 +587,7 @@ class DeviceSession:
                         break
                     if not text.strip():  # a silent answer ("stop the music" is ""): nothing to say
                         continue
-                    pcm, sr = await asyncio.to_thread(self.srv.tts.synthesize, text)
-                    await audio_q.put((text, resample(pcm, sr, DOWN_RATE)))
+                    await audio_q.put((text, await asyncio.to_thread(self.srv.voice, text)))
             except Exception as e:  # the voice failed: end the answer rather than wait for it for ever
                 self.log(f"voice error: {type(e).__name__}: {e}")
             finally:

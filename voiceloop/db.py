@@ -54,6 +54,19 @@ MIGRATIONS = [
     """
     ALTER TABLE watches ADD COLUMN sources TEXT;
     """,
+    """
+    ALTER TABLE turns ADD COLUMN llm_s REAL;
+    ALTER TABLE turns ADD COLUMN tool_s REAL;
+    ALTER TABLE turns ADD COLUMN rounds INTEGER;
+    ALTER TABLE turns ADD COLUMN level REAL;
+    ALTER TABLE turns ADD COLUMN noise REAL;
+    ALTER TABLE turns ADD COLUMN confidence REAL;
+    ALTER TABLE turns ADD COLUMN voiced_s REAL;
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL, value REAL, detail TEXT NOT NULL DEFAULT '');
+    CREATE INDEX events_kind ON events(kind, at);
+    """,
 ]
 
 
