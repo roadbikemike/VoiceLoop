@@ -1,4 +1,7 @@
-# Next: music on the speaker via the firmware's `notify` player (handoff, 2026-12-06)
+# Music on the speaker via the firmware's `notify` player (handoff, 2026-12-06)
+
+**Status: built and working, 2026-12-06 (commits 098683e to f1562af).** Kept for its firmware facts. Open items now
+live in `FAR-FIELD-PLAN.md`.
 
 For the next Claude session and the founder. Read this first, then build only after the founder says **go**
 (they agreed to this plan in principle on 2026-12-06 but ran out of credits before giving the build go).
