@@ -370,6 +370,7 @@ class DeviceSession:
             t = time.time()
             raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
             stt_s = time.time() - t
+            save_clip(u, raw, conf)
             first = self.after_wake
             text = strip_wake(raw, first)
             addressed = first or self.fresh or bool(WAKE_RE.match(raw))
@@ -408,7 +409,8 @@ class DeviceSession:
                     return
                 self.reasked = True
                 self.log(f"(not sure: {raw!r}; confidence {conf:.2f}); asking again")
-                self.fresh = True  # the repeat counts as said to me
+                self.fresh = True  # the repeat counts as said to me...
+                self.my_level = u.level  # ...if about as loud as this: faint room noise is not the repeat ("Thank you." at 0.003)
                 asyncio.create_task(self.say("Sorry, I didn't catch that."))  # say() marks itself as the answer
                 return
             if addressed:
@@ -549,6 +551,26 @@ class DeviceSession:
             first = first or time.time()
             self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
         return first, True
+
+
+CLIPS_DIR = os.environ.get("VOICELOOP_SAVE_CLIPS", "")  # diagnostics only: save what the speaker sends (off by default)
+
+
+def save_clip(u, text, conf):
+    """With VOICELOOP_SAVE_CLIPS=<dir> set: each utterance as received, a 16 kHz WAV named by time, plus what Whisper
+    heard. For finding out why speech is misheard; it records whatever is said near the speaker, so off unless asked."""
+    if not CLIPS_DIR:
+        return
+    import wave
+    os.makedirs(CLIPS_DIR, exist_ok=True)
+    name = os.path.join(CLIPS_DIR, time.strftime("%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}")
+    with wave.open(name + ".wav", "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(UP_RATE)
+        w.writeframes((np.clip(u.audio, -1, 1) * 32767).astype(np.int16).tobytes())
+    with open(name + ".txt", "w") as f:
+        f.write(f"{text}\nconfidence {conf:.2f} level {u.level:.4f} voiced {u.voiced_s:.2f}s\n")
 
 
 async def until(aw, stop):

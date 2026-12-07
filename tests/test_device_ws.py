@@ -582,3 +582,17 @@ def test_without_wake_word_audio_the_first_words_are_answered_and_count_as_addre
             await collect(ws, timeout=1.5)
     run(srv, scenario)
     assert len(srv.assistant.llm.calls) == 3  # the first turn, then two follow-ups (the first is not a follow-up)
+
+
+def test_after_asking_again_faint_room_noise_is_not_taken_as_the_repeat(server):
+    """2026-12-06: after "Sorry, I didn't catch that", a faint "Thank you." (level 0.003) was answered."""
+    srv = server(texts=[("Meteorit", -6.57), ("What time is it?", -0.4)], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]))
+        await collect(ws, timeout=3.0)
+        await send_audio(ws, np.concatenate([speech(1.0) * 0.3, silence(0.6)]))  # speech, but a third as loud
+        return await collect(ws, timeout=2.0)
+    got = run(srv, scenario)
+    assert not any(isinstance(m, dict) and m.get("type") == "stt" for m, _ in got) and srv.assistant.llm.calls == []
