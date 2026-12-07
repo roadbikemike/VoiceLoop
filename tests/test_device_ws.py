@@ -674,7 +674,7 @@ class _LoudContainer(_Container):
 
 def _stream_levels(data):
     """Decoded peak per Opus packet of a captured stream."""
-    pages = read_pages(data[:data.rfind(b"OggS")] if not data.endswith(bytes(0)) else data)
+    pages = read_pages(data[:data.rfind(b"OggS")])  # the capture stops mid-page: drop the last one
     dec = Decoder(24000)
     return [float(np.max(np.abs(dec.decode(p[2])))) for p in pages[2:]]
 
@@ -827,10 +827,51 @@ def test_a_stalling_station_keeps_the_stream_alive_with_silence(server, monkeypa
         return data, arrivals
     data, arrivals = run(srv, scenario)
     gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
-    assert max(gaps) < 1.0, max(gaps)  # bytes kept coming through the 2.5 s stall
+    # 2 s of music sent, then 2.5 s without: silence must start before the speaker runs out, far under its ~5 s
+    assert max(gaps) < 2.0, max(gaps)
     levels = _stream_levels(data)
     first_quiet = next(i for i, x in enumerate(levels) if i > 5 and x < 0.01)
     assert any(x > 0.03 for x in levels[first_quiet:]), "the station's music came back after the silence"
+
+
+class _PausingContainer(_Container):
+    """3 s of music at once, a 1 s pause (a station sending in bursts), then more music."""
+
+    def demux(self, stream):
+        for i in range(30):
+            yield _TonePacket(0.1)
+        time.sleep(1.0)
+        for i in range(600):
+            yield _TonePacket(0.1)
+
+
+def test_a_short_pause_from_the_station_adds_no_silence(server, monkeypatch):
+    """2026-12-07: with the speaker holding 4 s, silence went in after every 0.3 s pause between the station's
+    bursts (0.4 s every 2-3 s, heard as the music cutting out). The speaker still had music: send none."""
+    fake_av(monkeypatch)
+    sys.modules["av"].open = lambda url, timeout=None: _PausingContainer()
+    srv = server(texts=["What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        player = srv.assistant._players[device_ws.SOURCE_PREFIX + MAC]
+        await asyncio.to_thread(player.play, "http://bursty.example/stream", "Bursty FM")
+        await _ask(ws)
+        note, got = await notified(ws)
+        await ws.close()
+        resp = await client.get(urlparse(note["audio_url"]).path)
+        data, t0 = b"", time.time()
+        async for chunk in resp.content.iter_chunked(512):
+            data += chunk
+            if time.time() - t0 > 2.5:
+                break
+        resp.close()
+        return data
+    levels = _stream_levels(run(srv, scenario))
+    music = [i for i, x in enumerate(levels) if x > 0.03]
+    assert len(music) > 60, len(music)  # music from after the pause arrived
+    assert all(levels[i] > 0.03 for i in range(music[0], music[-1])), "silence inside the music"
+    assert not any("silence sent" in line for line in srv.logs), srv.logs
 
 
 def test_leaving_during_a_station_hand_off_stops_the_music():

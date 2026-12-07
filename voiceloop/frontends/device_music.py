@@ -25,7 +25,10 @@ RATE, FRAME_MS = 24000, 60
 BITRATE = 64000       # music; the libopus default (~21 kbps here) sounded thin (2026-12-06)
 FIRST_AUDIO_S = 8.0   # a station that sends no audio within this is skipped
 READ_TIMEOUT_S = 6.0   # a live station silent this long has stalled (15 before 2026-12-06: long silences)
-KEEPALIVE_AFTER_S = 0.3  # nothing sent this long: send silence so the speaker keeps the stream
+# Silence goes out only when the speaker is about to run out of what was already sent (it hangs up on a stream
+# silent ~5 s). 2026-12-07: "nothing sent for 0.3 s" padded the station's ordinary pauses between bursts with
+# 0.4 s of silence every 2-3 s once the speaker buffered 4 s (firmware patch): heard as the music cutting out.
+KEEPALIVE_LEAD_S = 0.5
 KEEPALIVE_FRAMES = 8     # 0.48 s of silence at a time (real time)
 STALL_S = 5.0          # the speaker left a stream already this long without music: that station is dead
 RECONNECTS = 1
@@ -234,25 +237,38 @@ class DeviceMusic:
         self.streaming, self.last_sound = True, time.time()
 
         write_lock, last_write = asyncio.Lock(), {"t": time.time()}
+        played_by = {"t": time.time()}  # when the speaker will have played everything sent so far (real time)
+        gap = {"start": None}  # silence filling in for music that was not ready (keepalive), since when
 
         async def send(pcm, sound=True):
             async with write_lock:
                 if sound:
                     self.last_sound = time.time()
+                    if gap["start"] is not None:
+                        # Diagnostic (2026-12-07, music cutting out while the speaker never ran short): a gap
+                        # here is silence the listener hears. Timestamped to line up with the speaker's log.
+                        self.log(f"[radio {time.strftime('%H:%M:%S')}: {time.time() - gap['start']:.2f}s of "
+                                 f"silence sent: no music was ready from the station decoder]")
+                        gap["start"] = None
                 for packet in enc.frames(pcm):
                     pos["granule"] += frame * 2  # Ogg Opus counts 48 kHz samples
                     await resp.write(ogg_page(serial, pos["seq"], pos["granule"], packet))
                     pos["seq"] += 1
                 last_write["t"] = time.time()
+                # if it already ran dry, it starts this piece now
+                played_by["t"] = max(played_by["t"], last_write["t"]) + len(pcm) / RATE
 
         async def keepalive():
             """The speaker hangs up on a stream silent for ~5 s (2026-12-06: it left while a dead station timed out,
-            before "...stopped. Playing ..." was said). While nothing else is sent: real-time silence."""
+            before "...stopped. Playing ..." was said). Silence only once the speaker is nearly out of music: any
+            silence sent is heard, so it must never go in while the speaker still has music queued."""
             hush = np.zeros(frame * KEEPALIVE_FRAMES, np.float32)
             while True:
-                await asyncio.sleep(KEEPALIVE_FRAMES * FRAME_MS / 1000)
+                await asyncio.sleep(0.1)
                 # a write waiting on the speaker (it reads at playback speed) is not a stall: never pad the music
-                if not write_lock.locked() and time.time() - last_write["t"] > KEEPALIVE_AFTER_S:
+                if not write_lock.locked() and played_by["t"] - time.time() < KEEPALIVE_LEAD_S:
+                    if gap["start"] is None and time.time() - self.last_sound < STALL_S:  # music had been flowing
+                        gap["start"] = last_write["t"]
                     await send(hush, sound=False)
 
         async def say_pending():
