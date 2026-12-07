@@ -272,6 +272,23 @@ class DeviceSession:
     def log(self, m):
         self.srv.log(f"  [{self.id}] {m}")
 
+    def metric(self, u, outcome, **extra):
+        """One line per utterance in data/speaker_metrics.jsonl: how loud it was over the room, how sure Whisper was,
+        what it heard and what came of it. No audio is kept. For comparing firmware builds day by day."""
+        path = self.srv.s.speaker_metrics_file
+        if not path:
+            return
+        row = {"t": time.strftime("%Y-%m-%d %H:%M:%S"), "device": self.id, "outcome": outcome,
+               "heard": getattr(u, "raw", ""), "confidence": round(getattr(u, "conf", 0.0), 3),
+               "level": round(u.level, 5), "noise": round(getattr(u, "noise", 0.0), 5),
+               "voiced_s": round(u.voiced_s, 2), "length_s": round(len(u.audio) / UP_RATE, 2), **extra}
+        try:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "a") as f:
+                f.write(json.dumps(row) + "\n")
+        except OSError as e:
+            self.log(f"(metrics not written: {e})")
+
     async def send_json(self, msg):
         if not self.ws.closed:
             async with self.send_lock:
@@ -371,6 +388,7 @@ class DeviceSession:
             raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
             stt_s = time.time() - t
             save_clip(u, raw, conf)
+            u.conf, u.raw, u.noise = conf, raw, noise_floor(u.audio)
             first = self.after_wake
             text = strip_wake(raw, first)
             addressed = first or self.fresh or bool(WAKE_RE.match(raw))
@@ -385,6 +403,7 @@ class DeviceSession:
                     "our own voice" if echo_of(text, self.said) else "")
                 if why:
                     self.log(f"(ignored while answering: {raw!r}; {why})")
+                    self.metric(u, "ignored while answering")
                     return
                 self.log(f"interrupted by {text!r}")
                 await self._stop_answer()
@@ -394,21 +413,25 @@ class DeviceSession:
             if not text:
                 if raw:
                     self.log("heard the wake word; waiting for the question")
+                    self.metric(u, "wake word only")
                     self.deadline = time.time() + s.no_speech_s
                 return
             why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s)
             if why:
                 self.log(f"(ignored: {raw!r}; {why})")
+                self.metric(u, "ignored")
                 return
             if addressed and conf < s.min_confidence:
                 # Whisper is guessing (soft speech: "Okay, sure. Don't forget to make it." at -1.42 for "turn off the
                 # kitchen lights", 2026-12-06): ask once rather than answer a guess.
                 if self.reasked:
                     self.log(f"(not sure again: {raw!r}; confidence {conf:.2f}); giving up")
+                    self.metric(u, "not sure, gave up")
                     await self.finish()
                     return
                 self.reasked = True
                 self.log(f"(not sure: {raw!r}; confidence {conf:.2f}); asking again")
+                self.metric(u, "not sure, asked again")
                 self.fresh = True  # the repeat counts as said to me...
                 self.my_level = u.level  # ...if about as loud as this: faint room noise is not the repeat ("Thank you." at 0.003)
                 asyncio.create_task(self.say("Sorry, I didn't catch that."))  # say() marks itself as the answer
@@ -417,6 +440,7 @@ class DeviceSession:
                 self.followups = 0
             elif self.followups >= MAX_FOLLOWUPS:  # room chatter keeps a conversation going for ever otherwise
                 self.log(f"(ignored: {raw!r}; {self.followups} answers without \"Jarvis\" already)")
+                self.metric(u, "follow-up cap")
                 await self.finish()
                 return
             else:
@@ -426,7 +450,8 @@ class DeviceSession:
                 self.log("ending the conversation")
                 await self.finish()
                 return
-            self.log(f"You said: {text}  ({u.voiced_s:.2f}s of speech, level {u.level:.3f}, confidence {conf:.2f})")
+            self.log(f"You said: {text}  ({u.voiced_s:.2f}s of speech, level {u.level:.3f}, noise {u.noise:.4f}, "
+                     f"confidence {conf:.2f})")
             self.answer = asyncio.create_task(self._answer(text, u, stt_s))
 
     # ----- answering -----
@@ -458,6 +483,8 @@ class DeviceSession:
             if not self.ws.closed and not self.stop_ev.is_set():
                 await self.music.resume(self)
         reply = result.get("r")
+        self.metric(u, ("interrupted " if interrupted else "") + (reply.handled_by if reply else "error"),
+                    tools=list(reply.tools) if reply else [])
         if reply and reply.handled_by.startswith("command:") and not interrupted and not self.ws.closed:
             # A one-shot command (stop the music, a timer, lights) is done: close once it has been said, so the room
             # (a child talking nearby) is not answered as a follow-up. "Jarvis" starts the next one.
@@ -551,6 +578,16 @@ class DeviceSession:
             first = first or time.time()
             self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
         return first, True
+
+
+def noise_floor(audio, frame=800):
+    """The room under the voice: the quietest fifth of 50 ms frames (RMS). Each utterance has ~0.3 s before the speech
+    and ~0.7 s after it, so this is the background, not the voice."""
+    n = len(audio) // frame
+    if n < 5:
+        return 0.0
+    rms = np.sqrt(np.mean(np.asarray(audio[:n * frame], np.float32).reshape(n, frame) ** 2, axis=1))
+    return float(np.percentile(rms, 20))
 
 
 CLIPS_DIR = os.environ.get("VOICELOOP_SAVE_CLIPS", "")  # diagnostics only: save what the speaker sends (off by default)

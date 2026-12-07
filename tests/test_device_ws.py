@@ -60,6 +60,7 @@ def server(settings, tmp_path):
     def _make(texts=(), replies=(), tts_s=0.3):
         settings.device_ids = [MAC.upper()]
         settings.device_secret_file = str(tmp_path / "secret.txt")
+        settings.speaker_metrics_file = str(tmp_path / "metrics.jsonl")
         settings.silence_ms, settings.no_speech_s, settings.followup_s = 400, 1.0, 1.0
         a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies)), log=lambda m: None, skills=[])
         logs = []
@@ -596,3 +597,19 @@ def test_after_asking_again_faint_room_noise_is_not_taken_as_the_repeat(server):
         return await collect(ws, timeout=2.0)
     got = run(srv, scenario)
     assert not any(isinstance(m, dict) and m.get("type") == "stt" for m, _ in got) and srv.assistant.llm.calls == []
+
+
+def test_each_utterance_is_measured_without_keeping_audio(server):
+    """For comparing firmware builds by day: level, room noise, confidence, what was heard, outcome. No audio."""
+    srv = server(texts=[("Meteorit", -6.57), "What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        for _ in range(2):
+            await send_audio(ws, np.concatenate([silence(0.3), speech(1.0), silence(0.8)]))
+            await collect(ws, timeout=3.0)
+    run(srv, scenario)
+    rows = [json.loads(line) for line in open(srv.s.speaker_metrics_file)]
+    assert [r["outcome"] for r in rows] == ["not sure, asked again", "llm"]
+    assert rows[1]["heard"] == "What time is it?" and rows[1]["level"] > 10 * rows[1]["noise"]
+    assert not any(k in r for r in rows for k in ("audio", "pcm"))

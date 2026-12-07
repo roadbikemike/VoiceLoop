@@ -134,6 +134,7 @@ def main():
     s = config.load()
     s.device_ids, s.device_port = [MAC], PORT
     s.device_secret_file = os.path.join(tempfile.mkdtemp(), "secret.txt")
+    s.speaker_metrics_file = ""
     assistant = Assistant(s, db=DB(":memory:"), log=lambda m: None)
     stt, tts = STT(s.whisper), TTS(s.tts, s.kokoro_voice, s.say_voice)
     stt.warm()

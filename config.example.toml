@@ -31,6 +31,7 @@
 # device_port = 8765    # the speakers connect here (config request and WebSocket)
 # device_host = "0.0.0.0"    # listen on every network; firewall it to the speakers' network
 # device_ids = []    # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
+# speaker_metrics_file = "data/speaker_metrics.jsonl"    # per utterance: level, noise, confidence, what was heard, outcome (no audio); "" = off
 # device_secret_file = "data/device_secret.txt"    # made on first run; device tokens are derived from it
 
 # --- speech ---
