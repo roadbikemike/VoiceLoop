@@ -1,0 +1,95 @@
+--- a/main/audio/codecs/box_audio_codec.h
++++ b/main/audio/codecs/box_audio_codec.h
+@@ -22,6 +22,7 @@
+     std::mutex data_if_mutex_;
+     int reference_gain_channel_ = -1;
+     float reference_gain_ = 0.0f;
++    int microphone_channels_ = 1;  // VoiceLoop: 2 = both onboard mics (MMR); 1 = stock (MR)
+ 
+     void CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
+                               gpio_num_t din);
+@@ -34,7 +35,7 @@
+                   gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
+                   gpio_num_t pa_pin, uint8_t es8311_addr, uint8_t es7210_addr, bool input_reference,
+                   float input_gain = 30.0f, int reference_gain_channel = -1,
+-                  float reference_gain = 0.0f, float pa_voltage = 5.0f);
++                  float reference_gain = 0.0f, float pa_voltage = 5.0f, int microphone_channels = 1);
+     virtual ~BoxAudioCodec();
+ 
+     virtual void SetOutputVolume(int volume) override;
+--- a/main/audio/codecs/box_audio_codec.cc
++++ b/main/audio/codecs/box_audio_codec.cc
+@@ -10,10 +10,14 @@
+                              gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout,
+                              gpio_num_t din, gpio_num_t pa_pin, uint8_t es8311_addr,
+                              uint8_t es7210_addr, bool input_reference, float input_gain,
+-                             int reference_gain_channel, float reference_gain, float pa_voltage) {
++                             int reference_gain_channel, float reference_gain, float pa_voltage,
++                             int microphone_channels) {
+     duplex_ = true;                              // 是否双工
+     input_reference_ = input_reference;          // 是否使用参考输入，实现回声消除
+-    input_channels_ = input_reference_ ? 2 : 1;  // 输入通道数
++    // VoiceLoop: optionally both microphones (as Box Lite's microphone_channels); default 1 keeps stock behaviour.
++    assert(microphone_channels == 1 || microphone_channels == 2);
++    microphone_channels_ = microphone_channels;
++    input_channels_ = microphone_channels_ + (input_reference_ ? 1 : 0);  // 输入通道数
+     input_sample_rate_ = input_sample_rate;
+     output_sample_rate_ = output_sample_rate;
+     input_gain_ = input_gain;
+@@ -206,9 +210,17 @@
+         if (input_reference_) {
+             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
+         }
++        if (microphone_channels_ == 2) {
++            fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2);  // TDM slot 2 = ES7210 MIC2
++        }
+         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
+         ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
+             input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), input_gain_));
++        if (microphone_channels_ == 2) {
++            // Gain masks use physical MIC numbering: MIC2 is bit 1.
++            ESP_ERROR_CHECK(esp_codec_dev_set_in_channel_gain(
++                input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1), input_gain_));
++        }
+         if (input_reference_ && reference_gain_channel_ >= 0) {
+             // ES7210 gain masks use physical MIC numbering, which differs
+             // from the TDM slot order (MIC1, MIC3, MIC2, MIC4).
+@@ -247,6 +259,14 @@
+ int BoxAudioCodec::Read(int16_t* dest, int samples) {
+     if (input_enabled_) {
+         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_read(input_dev_, (void*)dest, samples * sizeof(int16_t)));
++        if (microphone_channels_ == 2 && input_reference_) {
++            // VoiceLoop: slots arrive as MIC1, MIC3 (reference), MIC2; the AFE wants mic, mic, reference ("MMR").
++            for (int i = 0; i + 2 < samples; i += 3) {
++                int16_t reference = dest[i + 1];
++                dest[i + 1] = dest[i + 2];
++                dest[i + 2] = reference;
++            }
++        }
+     }
+     return samples;
+ }
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -184,6 +184,8 @@
+     afe_config->agc_init = false;
+     afe_config->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+ 
++    ESP_LOGI(TAG, "AFE input %s, mode %d, se_init %d, ns_init %d", input_format.c_str(),
++             (int)afe_config->afe_mode, (int)afe_config->se_init, (int)afe_config->ns_init);  // VoiceLoop
+     ESP_LOGI(TAG, "Before AFE create: free=%u min=%u largest=%u",
+              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+--- a/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
++++ b/main/boards/espressif/esp32-s3-korvo-2-v3.0/esp32s3_korvo2_v3_board.cc
+@@ -425,7 +425,9 @@
+             AUDIO_CODEC_ES8311_ADDR, 
+             AUDIO_CODEC_ES7210_ADDR, 
+             AUDIO_INPUT_REFERENCE,
+-            MIC_INPUT_GAIN_DB);  // VoiceLoop: the default 30 dB only heard "Jarvis" within a few feet
++            MIC_INPUT_GAIN_DB,  // VoiceLoop: the default 30 dB only heard "Jarvis" within a few feet
++            -1, 0.0f, 5.0f,     // stock reference gain and PA voltage
++            2);                 // VoiceLoop: both microphones (ES7210 MIC1 and MIC2; reference on MIC3)
+         return &audio_codec;
+     }
+ 

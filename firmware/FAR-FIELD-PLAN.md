@@ -1,6 +1,11 @@
 # Later: hearing from across the room (two microphones), and other open speaker items
 
-Written 2026-12-06 for a later session. Nothing here is built. Build only after the founder says go.
+Written 2026-12-06. **Status (2026-12-06, late):** go given. Server metrics on (`data/speaker_metrics.jsonl`, no audio;
+commit cc36163). Patch `patches/voiceloop-two-mics.patch` written, not built: it applies cleanly after the other
+patches on fresh stock v2.6.0. Schematic (sheet 4) confirms: mic U23 -> ES7210 MIC1, mic U31 -> MIC2, echo reference
+(DAC_AOUTLP/N) -> MIC3. TDM slots arrive MIC1, MIC3, MIC2; the patch reorders them to mic, mic, reference. The serial log
+shows `AFE input MMR, mode .., se_init ..` at boot. Next: a baseline day of normal use on the current firmware (a518984),
+then the Linux box saves `xiaozhi.bin`, builds with the patch and flashes, then a day on two mics, then compare.
 
 ## Goal
 Commands should work from several feet away, up to about 10 ft, like the founder's Alexa, without leaning in.
