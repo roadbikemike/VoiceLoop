@@ -39,7 +39,13 @@ FOREIGN_RE = re.compile(r"[^\x00-\u024f\u2000-\u206f\u20ac\u2122]")  # letters o
 def not_for_me(text, voiced_s, level, conf, my_level, s, strict=False):
     """Why this clip should be ignored, or "" to answer it. my_level is set only for follow-ups (no wake word):
     those must be about as loud as the person who woke it, so a voice from another room is not taken as a question."""
-    if not text or is_noise(text, voiced_s, s.min_voiced_s, 1.0 if strict else 0.8):
+    # A short clip that is as loud as real speech and that Whisper is sure of is a short word, not noise. 2026-12-07:
+    # "Stop." at 0.29 s (and 0.19, 0.10) was dropped while music played; the made-up "Thank you."s are quiet (mostly
+    # 0.001-0.006) or unsure. It still has to clear the other checks (the "Thank you." list, words per second).
+    loud_and_sure = (voiced_s >= s.short_min_s and level >= s.short_loud_level
+                     and conf >= s.short_min_confidence)
+    min_voiced = s.short_min_s if loud_and_sure else s.min_voiced_s
+    if not text or is_noise(text, voiced_s, min_voiced, 1.0 if strict else 0.8):
         return f"only {voiced_s:.2f}s of speech; probably noise"
     if FOREIGN_RE.search(text):
         return "not English; probably background noise"

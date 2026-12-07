@@ -89,3 +89,16 @@ def test_notice_lowers_the_music_and_restores_it(settings, monkeypatch):  # 2026
     assert h.player.ducked is True and len(seen) == 2
     h.deliver(Notice("A watch changed."))  # not an alarm: no sound
     assert len(seen) == 2
+
+
+def test_a_loud_clear_short_word_is_not_noise():
+    # 2026-12-07: "Stop." at 0.29 s was dropped as noise while music played; made-up "Thank you."s are quiet
+    from voiceloop import config
+    from voiceloop.frontends.listening import not_for_me
+    s = config.Settings()
+    assert not_for_me("Stop.", 0.29, 0.0137, -0.81, None, s) == ""          # loud and sure: kept
+    assert not_for_me("Stop", 0.10, 0.0092, -0.21, None, s) == ""
+    assert not_for_me("Stop.", 0.29, 0.0030, -0.81, None, s)                # quiet: still noise
+    assert not_for_me("Stop.", 0.29, 0.0137, -2.5, None, s)                 # Whisper unsure: still noise
+    assert not_for_me("All right.", 0.03, 0.0432, -0.94, None, s)           # a 0.03 s bang: still noise
+    assert not_for_me("Thank you.", 0.29, 0.0137, -0.5, None, s)            # the phantom list still applies

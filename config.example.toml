@@ -57,6 +57,9 @@
 # followup_min_confidence = -1.0    # ...and Whisper at least this sure (avg log-prob; 0 = certain)
 # min_confidence = -1.0    # the words after "Jarvis" below this (Whisper guessing): "Sorry, I didn't catch that"
 # min_voiced_s = 0.3    # less speech than this in a clip = noise
+# short_min_s = 0.08    # ...but a loud, clear short word ("Stop.") counts down to this
+# short_loud_level = 0.009
+# short_min_confidence = -1.0
 
 # --- storage ---
 # db_path = "data/voiceloop.db"    # relative to the project folder; holds your notes, timers and log
