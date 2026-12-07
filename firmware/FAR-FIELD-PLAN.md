@@ -7,6 +7,12 @@ patches on fresh stock v2.6.0. Schematic (sheet 4) confirms: mic U23 -> ES7210 M
 shows `AFE input MMR, mode .., se_init ..` at boot. Next: a baseline day of normal use on the current firmware (a518984),
 then the Linux box saves `xiaozhi.bin`, builds with the patch and flashes, then a day on two mics, then compare.
 
+**Result (2026-12-06, ~19:56): two-mic build flashed and KEPT.** Boot: `AFE input MMR`, 2 microphones + 1 playback,
+SE(BSS) on both pipelines. Baseline on one mic (a518984): 4/5 commands clean, and the only quiet try (level 0.003)
+failed. Two mics, from all over the room: 8/9 clean. 6/7 quiet tries (level 0.0022-0.0037) were heard exactly, at
+confidence -0.36 to -0.43. "Jarvis" over music works. Still open for a full PASS: a counted 10 tries at ~10 ft (need 9).
+Rollback image: `~/xiaozhi-a518984.bin` on the Linux box.
+
 ## Goal
 Commands should work from several feet away, up to about 10 ft, like the founder's Alexa, without leaning in.
 
@@ -55,6 +61,9 @@ Expectation: two mics are not Alexa's seven. Expect a modest gain, not Alexa-lev
 - **Timers and weather alerts on the speaker.** An idle speaker can't be reached over WebSocket, so timers ring on the
   Mac. Options: full MQTT (broker, UDP audio; rewrites the conversation path) or a small alert-only channel (MQTT only
   for notify, or an idle WebSocket). Plan first; the founder picks the alert rules (which alerts, quiet hours, NWS API).
+- **Batch with the next firmware build (founder, 2026-12-06):** no water-drop sound when a stream starts.
+  `StartNotification()` in `main/application.cc` plays `OGG_POPUP` before every notify stream (after "Playing ...",
+  and every time music resumes). Skip only that call; keep the drop after "Jarvis" (the cue to speak).
 - **Voice volume**, one volume for voice and music that persists (firmware `set_volume` over MCP; saved in NVS).
   Designed, not built.
 - **Usage now:** "Jarvis", wait for the water-drop sound to end, then speak. Keep the speaker away from computers and fans.

@@ -255,7 +255,7 @@ def main():
     s = config.load()
     s.device_ids, s.device_port = [MAC], PORT
     s.device_secret_file = os.path.join(tmp, "secret.txt")
-    s.speaker_metrics_file = ""
+    s.speaker_metrics_file = s.device_reports_file = ""
     s.ha_url, s.mcp_url, s.use_tools, s.use_memory = "", "", False, False
     s.telegram_env = os.path.join(tmp, "none.env")
     s.db_path = os.path.join(tmp, "db.sqlite")

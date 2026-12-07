@@ -43,6 +43,7 @@ from ..core import Assistant
 from ..speech.opus import Decoder, Encoder
 from ..skills.radio import parse
 from .device_music import PATH as RADIO_PATH, DeviceMusic
+from .device_status import DeviceStatus, Reports, boot_line
 from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, strip_wake
 
 OTA_PATH, WS_PATH = "/xiaozhi/ota/", "/xiaozhi/v1/"
@@ -158,6 +159,11 @@ class DeviceServer:
             assistant.add_notifier(SOURCE_PREFIX + d, functools.partial(self.deliver, d))
             self.music[d] = DeviceMusic(d, log=self.log)
             assistant.add_player(SOURCE_PREFIX + d, self.music[d])
+        self.source_prefix = SOURCE_PREFIX
+        self.reports = Reports(settings.device_reports_file)  # each speaker's last start-up report (diagnostics)
+        status = DeviceStatus(assistant.ctx, self)
+        assistant.skills.append(status)
+        assistant.ctx.skills[status.name] = status
 
     def app(self):
         app = web.Application()
@@ -201,7 +207,17 @@ class DeviceServer:
             return web.json_response({"error": "unknown device"}, status=403)
         now = time.time()
         east = -(time.altzone if time.localtime(now).tm_isdst > 0 else time.timezone)
-        self.log(f"[device {did}: sent its config]")
+        report = None
+        if request.can_read_body:
+            try:
+                report = await request.json()
+            except Exception:
+                report = None
+        if isinstance(report, dict):
+            self.reports.put(did, report)
+            self.log(f"[device {did}: started; {boot_line(report)}]")
+        else:
+            self.log(f"[device {did}: sent its config]")
         return web.json_response({
             "websocket": {"url": f"ws://{request.host}{WS_PATH}", "token": token_for(self.secret, did)},
             "server_time": {"timestamp": int(now * 1000), "timezone_offset": east // 60}})
@@ -235,6 +251,17 @@ class DeviceServer:
     def deliver(self, did, notice):
         """A timer or reminder set on this speaker (runs on the timer thread)."""
         session = self.sessions.get(did)
+        music = self.music.get(did)
+        if not session and music is not None and music.streaming and (notice.alarm or speaks(notice)):
+            # idle and playing music: said inside the music stream (a station that dropped, a timer)
+            try:
+                parts = ([chime(DOWN_RATE)] if notice.alarm else []) + \
+                        ([resample(*self.tts.synthesize(notice.text), DOWN_RATE)] if speaks(notice) else [])
+                if music.announce(np.concatenate(parts)):
+                    self.log(f"[device {did}: said in the music stream: {notice.text}]")
+                    return
+            except Exception as e:
+                self.log(f"[device {did}: could not say it in the music stream ({e})]")
         if session and self.loop:
             try:
                 asyncio.run_coroutine_threadsafe(session.say(notice.text, alarm=notice.alarm, speak=speaks(notice)),
@@ -348,6 +375,12 @@ class DeviceSession:
         elif kind == "abort":
             self.log(f"speaker interrupted the answer ({m.get('reason', '')})")
             await self._stop_answer()
+            if m.get("reason") == "wake_word_detected":
+                # "Jarvis" over an answer is a new wake (2026-12-06: its tail came through as "Jervis.", was answered,
+                # taught memory a "son named Jervis", and the follow-up cap then ignored the next "Jarvis")
+                self.after_wake = self.fresh = True
+                self.followups = 0
+                self.srv.assistant.on_wake(self.source)
 
     def _audio(self, packet):
         try:

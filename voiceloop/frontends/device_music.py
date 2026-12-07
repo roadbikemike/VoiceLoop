@@ -22,8 +22,12 @@ from ..skills.radio import PlayError
 from ..speech.opus import Encoder
 
 RATE, FRAME_MS = 24000, 60
+BITRATE = 64000       # music; the libopus default (~21 kbps here) sounded thin (2026-12-06)
 FIRST_AUDIO_S = 8.0   # a station that sends no audio within this is skipped
-READ_TIMEOUT_S = 15.0
+READ_TIMEOUT_S = 6.0   # a live station silent this long has stalled (15 before 2026-12-06: long silences)
+KEEPALIVE_AFTER_S = 0.3  # nothing sent this long: send silence so the speaker keeps the stream
+KEEPALIVE_FRAMES = 8     # 0.48 s of silence at a time (real time)
+STALL_S = 5.0          # the speaker left a stream already this long without music: that station is dead
 RECONNECTS = 1
 RECONNECT_WAIT_S = 1.0
 MAX_BAD_PACKETS = 50  # in a row
@@ -156,7 +160,9 @@ class DeviceMusic:
         self.streaming = False
         self.sent_at = 0.0
         self.host = ""         # this server as the speaker reaches it (from its websocket request)
-        self.on_drop = None
+        self.on_drop = None    # set by the radio skill: next station after a drop
+        self.spoken = queue.Queue()  # speech waiting to go into the stream (announce)
+        self.last_sound = 0.0  # when the stream last carried audio
         self.lock = threading.Lock()
 
     @property
@@ -193,8 +199,27 @@ class DeviceMusic:
         self.log(f"[radio: {self.now} -> speaker {self.did} (level {self.level:.2f})]")
         return True
 
+    def announce(self, pcm):
+        """Speech (24 kHz float32) into the stream now playing, between music frames: the idle speaker has no
+        conversation to say it in. False when nothing is streaming."""
+        if not self.streaming:
+            return False
+        self.spoken.put(np.asarray(pcm, np.float32))
+        return True
+
+    def _dropped(self, name):
+        """The station gave up: the radio skill moves to the next one and says so (through announce), or stops."""
+        if self.on_drop:
+            try:
+                self.on_drop(name)
+                return
+            except Exception as e:
+                self.log(f"[radio: finding another station failed: {e}]")
+        self.stop()
+
     async def serve(self, request, token, web):
-        """GET /xiaozhi/radio/<token>.ogg: the station as chunked Ogg Opus, volume applied as it is encoded."""
+        """GET /xiaozhi/radio/<token>.ogg: the station as chunked Ogg Opus, volume applied as it is encoded. When
+        the station dies, the next one from the same search continues in this same stream, after a spoken note."""
         with self.lock:
             if not (self.on and self.token and secrets.compare_digest(token, self.token)):
                 return web.Response(status=404)
@@ -202,8 +227,92 @@ class DeviceMusic:
         resp = web.StreamResponse(headers={"Content-Type": "audio/ogg", "Cache-Control": "no-store"})
         await resp.prepare(request)
         serial = int.from_bytes(secrets.token_bytes(4), "little")
+        frame = RATE * FRAME_MS // 1000
+        enc, pos = Encoder(RATE, FRAME_MS, BITRATE), {"seq": 2, "granule": 0}
+        while not self.spoken.empty():  # left over from a stream that ended
+            self.spoken.get_nowait()
+        self.streaming, self.last_sound = True, time.time()
+
+        write_lock, last_write = asyncio.Lock(), {"t": time.time()}
+
+        async def send(pcm, sound=True):
+            async with write_lock:
+                if sound:
+                    self.last_sound = time.time()
+                for packet in enc.frames(pcm):
+                    pos["granule"] += frame * 2  # Ogg Opus counts 48 kHz samples
+                    await resp.write(ogg_page(serial, pos["seq"], pos["granule"], packet))
+                    pos["seq"] += 1
+                last_write["t"] = time.time()
+
+        async def keepalive():
+            """The speaker hangs up on a stream silent for ~5 s (2026-12-06: it left while a dead station timed out,
+            before "...stopped. Playing ..." was said). While nothing else is sent: real-time silence."""
+            hush = np.zeros(frame * KEEPALIVE_FRAMES, np.float32)
+            while True:
+                await asyncio.sleep(KEEPALIVE_FRAMES * FRAME_MS / 1000)
+                # a write waiting on the speaker (it reads at playback speed) is not a stall: never pad the music
+                if not write_lock.locked() and time.time() - last_write["t"] > KEEPALIVE_AFTER_S:
+                    await send(hush, sound=False)
+
+        async def say_pending():
+            while not self.spoken.empty():
+                await send(self.spoken.get_nowait())
+
+        alive, phase = None, {"handing_off": False}
+        try:
+            await resp.write(ogg_head(serial))
+            alive = asyncio.create_task(keepalive())
+            while True:
+                why = await self._station(url, name, send, say_pending)
+                if not why:
+                    break
+                self.log(f"[radio: {name} dropped ({why}); giving up on it]")
+                phase["handing_off"] = True
+                await asyncio.to_thread(self._dropped, name)
+                await say_pending()
+                with self.lock:
+                    if not (self.on and self.url and self.url != url):
+                        break
+                    url, name = self.url, self.now
+                    self.token, self.dirty = token, False  # this stream carries the new station
+                phase["handing_off"] = False
+        except ConnectionError:  # the speaker left (Jarvis, or it stopped): not an error
+            self._left(name, phase["handing_off"])
+            return resp
+        except asyncio.CancelledError:
+            self._left(name, phase["handing_off"])
+            raise
+        finally:
+            if alive is not None:
+                alive.cancel()
+            self.streaming = False
+            with self.lock:
+                if self.token == token:
+                    self.token = None
+        try:
+            await resp.write_eof()
+        except ConnectionError:
+            pass
+        return resp
+
+    def _left(self, name, handing_off=False):
+        """The speaker left the stream: usually "Jarvis", and the music resumes after the answer. But if the station
+        had already gone silent, resuming brings back a dead station the listener thought had ended (2026-12-06:
+        Pink Floyd came back after a question about the temperature)."""
+        silent = time.time() - self.last_sound
+        if self.on and handing_off:  # 2026-12-06: left mid hand-off, then the next station came back after a question
+            self.log(f"[radio: speaker {self.did} left the stream while {name} was being replaced: music stopped]")
+            self.stop()
+        elif self.on and silent > STALL_S:
+            self.log(f"[radio: speaker {self.did} left the stream; {name} had been silent {silent:.0f}s: not resuming it]")
+            self.stop()
+        else:
+            self.log(f"[radio: speaker {self.did} left the stream]")
+
+    async def _station(self, url, name, send, say_pending):
+        """One station into the stream until it ends. Returns why it was given up on, "" if stopped."""
         stop, q, result = threading.Event(), queue.Queue(AHEAD_FRAMES), {}
-        self.streaming = True
         pending = {"a": np.zeros(0, np.float32)}
         frame = RATE * FRAME_MS // 1000
 
@@ -227,37 +336,15 @@ class DeviceMusic:
                 pass
 
         threading.Thread(target=run, daemon=True).start()
-        enc, seq, granule = Encoder(RATE, FRAME_MS), 2, 0
         try:
-            await resp.write(ogg_head(serial))
             while True:
+                await say_pending()  # a timer or a note, said over a pause in the music
                 try:
                     pcm = await asyncio.to_thread(q.get, True, 0.5)
                 except queue.Empty:
                     continue
                 if pcm is None:
-                    break
-                for packet in enc.frames(pcm * self.level):
-                    granule += frame * 2  # Ogg Opus counts 48 kHz samples
-                    await resp.write(ogg_page(serial, seq, granule, packet))
-                    seq += 1
-        except ConnectionResetError:  # the speaker left (Jarvis, or it stopped): not an error
-            self.log(f"[radio: speaker {self.did} left the stream]")
-            return resp
-        except asyncio.CancelledError:
-            self.log(f"[radio: speaker {self.did} left the stream]")
-            raise
+                    return result.get("why", "")
+                await send(pcm * self.level)
         finally:
             stop.set()
-            self.streaming = False
-            with self.lock:
-                if self.token == token:
-                    self.token = None
-        if result.get("why"):
-            self.log(f"[radio: {name} dropped ({result['why']}); giving up on it]")
-            self.stop()
-        try:
-            await resp.write_eof()
-        except ConnectionResetError:
-            pass
-        return resp

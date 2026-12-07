@@ -9,8 +9,8 @@ The decision is made once per turn and shared: `decide(turn)` returns it, or Non
 CONTEXT_MESSAGES = 6
 SCHEMA = {"type": "object",
           "properties": {"needs_weather": {"type": "boolean"}, "days": {"type": "integer"}, "place": {"type": "string"},
-                         "needs_web": {"type": "boolean"}},
-          "required": ["needs_weather", "days", "place", "needs_web"]}
+                         "needs_web": {"type": "boolean"}, "needs_device_status": {"type": "boolean"}},
+          "required": ["needs_weather", "days", "place", "needs_web", "needs_device_status"]}
 PROMPT = ("A voice assistant can look up the weather and search the internet. Decide what the user's LAST message "
           "needs. Use the earlier messages for context.\n"
           "needs_weather: true if answering needs the current weather or forecast. A follow-up such as \"and tomorrow?\" "
@@ -20,9 +20,12 @@ PROMPT = ("A voice assistant can look up the weather and search the internet. De
           "needs_web: true if answering correctly needs the internet right now to fetch a fact: things that change or that the assistant cannot "
           "know (news, sports results, prices, opening hours, recent releases, who currently holds a job, anything "
           "happening now). A follow-up to a news or sports answer needs it. It is false for small talk (even if it "
-          "mentions today), maths, instructions for fixing, repairing, cooking or making something, general knowledge, timers, music, reminders, the weather (that is "
+          "mentions today), questions about the assistant itself as a device (that is needs_device_status), maths, instructions for fixing, repairing, cooking or making something, general knowledge, timers, music, reminders, the weather (that is "
           "needs_weather), the home's sensors, any request to watch, track, start or stop watching something (even when it mentions a "
-          "price: the watch feature does its own lookups), or what the assistant knows about the user.\n\n"
+          "price: the watch feature does its own lookups), or what the assistant knows about the user.\n"
+          "needs_device_status: true if the user asks about the assistant itself as a device: its firmware, version "
+          "or updates, Wi-Fi, signal or connection, uptime or restarts, how well it hears, whether it is working "
+          "properly, a status report or a diagnostic. False for small talk such as \"how are you?\".\n\n"
           "Conversation so far:\n{context}\n\nLast message from the user: {text}")
 
 
@@ -37,7 +40,8 @@ def ask(llm, history, text):
     """The model's decision as a dict: needs_weather, days (1-7), place, needs_web."""
     r = llm.json(PROMPT.format(context=context(history), text=text), SCHEMA, max_tokens=80, timeout=30)
     return {"needs_weather": bool(r.get("needs_weather")), "days": max(1, min(int(r.get("days") or 1), 7)),
-            "place": (r.get("place") or "").strip(), "needs_web": bool(r.get("needs_web"))}
+            "place": (r.get("place") or "").strip(), "needs_web": bool(r.get("needs_web")),
+            "needs_device_status": bool(r.get("needs_device_status"))}
 
 
 def decide(turn):

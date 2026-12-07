@@ -61,6 +61,7 @@ def server(settings, tmp_path):
         settings.device_ids = [MAC.upper()]
         settings.device_secret_file = str(tmp_path / "secret.txt")
         settings.speaker_metrics_file = str(tmp_path / "metrics.jsonl")
+        settings.device_reports_file = str(tmp_path / "reports.json")
         settings.silence_ms, settings.no_speech_s, settings.followup_s = 400, 1.0, 1.0
         a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(list(replies)), log=lambda m: None, skills=[])
         logs = []
@@ -613,3 +614,252 @@ def test_each_utterance_is_measured_without_keeping_audio(server):
     assert [r["outcome"] for r in rows] == ["not sure, asked again", "llm"]
     assert rows[1]["heard"] == "What time is it?" and rows[1]["level"] > 10 * rows[1]["noise"]
     assert not any(k in r for r in rows for k in ("audio", "pcm"))
+
+
+def test_music_encoder_uses_the_asked_bitrate():
+    """The libopus default (~21 kbps at 24 kHz mono) sounded thin for music; the music stream asks for more.
+    Setting it goes through a variadic C call that needs care on Apple Silicon: measure the packets, not the API."""
+    import numpy as np
+    from voiceloop.frontends import device_music
+    from voiceloop.speech.opus import Encoder
+    rng = np.random.default_rng(0)
+    t = np.arange(24000 * 3) / 24000
+    audio = (0.3 * np.sin(2 * np.pi * 440 * t) + 0.1 * rng.standard_normal(len(t))).astype(np.float32)
+
+    def kbps(enc):
+        packets = list(enc.frames(audio))
+        return sum(map(len, packets)) * 8 / (len(packets) * 0.06) / 1000
+
+    assert kbps(Encoder(24000, 60)) < 32
+    assert abs(kbps(Encoder(24000, 60, device_music.BITRATE)) - device_music.BITRATE / 1000) < 4
+
+
+def _tone(amp, seconds=0.1, hz=600):
+    return (amp * np.sin(2 * np.pi * hz * np.arange(int(24000 * seconds)) / 24000)).astype(np.float32)
+
+
+class _ToneFrame(_Frame):
+    def __init__(self, amp):
+        self.amp = amp
+
+    def to_ndarray(self):
+        return _tone(self.amp).reshape(1, -1)  # Opus drops a flat (DC) signal: tones survive
+
+
+class _TonePacket(_Packet):
+    def __init__(self, amp):
+        self.amp = amp
+
+    def decode(self):
+        return [_ToneFrame(self.amp)]
+
+
+class _DyingContainer(_Container):
+    """A station that plays a little, then fails (and fails again on reconnect)."""
+
+    opened = 0
+
+    def demux(self, stream):
+        _DyingContainer.opened += 1
+        for i in range(30 if _DyingContainer.opened <= 2 else 0):  # play()'s check, the stream; then refused
+            yield _TonePacket(0.1)
+        raise OSError("Server returned 403 Forbidden")
+
+
+class _LoudContainer(_Container):
+    def demux(self, stream):
+        for i in range(600):
+            yield _TonePacket(0.3)
+
+
+def _stream_levels(data):
+    """Decoded peak per Opus packet of a captured stream."""
+    pages = read_pages(data[:data.rfind(b"OggS")] if not data.endswith(bytes(0)) else data)
+    dec = Decoder(24000)
+    return [float(np.max(np.abs(dec.decode(p[2])))) for p in pages[2:]]
+
+
+def test_a_station_that_dies_is_announced_and_the_next_one_plays_in_the_same_stream(server, monkeypatch):
+    """2026-12-06: a Pink Floyd station gave 403 a few seconds in and the speaker just went quiet. The radio skill's
+    on_drop picks the next station and says so; on the idle speaker that note must be spoken inside the stream."""
+    from voiceloop.base import Notice
+    from voiceloop.frontends import device_music
+    fake_av(monkeypatch)
+    _DyingContainer.opened = 0
+    sys.modules["av"].open = lambda url, timeout=None: _DyingContainer() if "dead" in url else _LoudContainer()
+    monkeypatch.setattr(device_music, "RECONNECT_WAIT_S", 0.0)
+    srv = server(texts=["What time is it?"], replies=["Noon."], tts_s=0.5)
+    said = srv.tts.synthesize
+    srv.tts.synthesize = lambda text: (_tone(0.2, 0.6, 300), said(text)[1])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        player = srv.assistant._players[device_ws.SOURCE_PREFIX + MAC]
+        await asyncio.to_thread(player.play, "http://dead.example/stream", "Dead FM")
+
+        def on_drop(name):  # what the radio skill does (skills/radio.py dropped)
+            player.play("http://good.example/stream", "Good FM")
+            srv.deliver(MAC, Notice(f"{name} stopped. Playing Good FM.", source=device_ws.SOURCE_PREFIX + MAC))
+        player.on_drop = on_drop
+        await _ask(ws)
+        note, got = await notified(ws)
+        assert note, kinds(got)
+        await ws.close()
+        resp = await client.get(urlparse(note["audio_url"]).path)
+        data = b""
+        async for chunk in resp.content.iter_chunked(4096):
+            data += chunk
+            if len(data) > 150000:
+                break
+        resp.close()
+        return data, player
+    data, player = run(srv, scenario)
+    levels = [round(x, 2) for x in _stream_levels(data)]
+    # Dead FM: 0.1 at level 0.5 = 0.05; then the note, at full level (0.2); then Good FM: 0.3 at level 0.5 = 0.15
+    first_voice = next(i for i, x in enumerate(levels) if x > 0.18)
+    after_voice = next(i for i in range(first_voice, len(levels)) if levels[i] < 0.18)
+    assert all(0.03 < x < 0.08 for x in levels[2:first_voice - 1]), levels[:first_voice]
+    assert all(0.12 < x < 0.18 for x in levels[after_voice + 2:after_voice + 30]), levels[after_voice:after_voice + 30]
+    assert srv.tts.said[-1] == "Dead FM stopped. Playing Good FM."
+    assert any("said in the music stream" in line for line in srv.logs)
+    assert player.now == "Good FM" and player.on
+
+
+def test_leaving_a_stream_that_had_gone_silent_does_not_resume_that_station(server, monkeypatch):
+    """2026-12-06: the station stalled, "Jarvis" for the temperature, and the dead station came back after the answer."""
+    from voiceloop.frontends import device_music
+    m = device_music.DeviceMusic("x", log=lambda s: None)
+    m.on, m.now, m.last_sound = True, "Stalled FM", time.time() - device_music.STALL_S - 1
+    m._left("Stalled FM")
+    assert not m.on
+    m.on, m.now, m.last_sound = True, "Fine FM", time.time()
+    m._left("Fine FM")
+    assert m.on  # an ordinary "Jarvis": the music comes back after the answer
+
+
+# ---- speaker diagnostics (device_status). Written 2026-12-06. ----
+REPORT = {"version": 2, "application": {"name": "xiaozhi", "version": "2.6.0", "compile_time": "Dec  6 2026T19:58:11Z",
+                                        "idf_version": "v5.5"},
+          "board": {"type": "esp32-s3-korvo2-v3", "ssid": "Home", "rssi": -52, "channel": 6, "ip": "10.0.0.9",
+                    "mac": MAC}}
+
+
+def test_the_start_up_report_is_kept_logged_and_survives_a_server_restart(server):
+    from voiceloop.frontends.device_status import Reports
+    srv = server()
+
+    async def scenario(client):
+        resp = await client.post(device_ws.OTA_PATH, headers={"Device-Id": MAC, "Client-Id": "x"}, json=REPORT)
+        return resp.status
+    assert run(srv, scenario) == 200
+    assert any("started; firmware 2.6.0 built 2026-12-06 19:58, Wi-Fi -52 dBm (strong), channel 6" in l for l in srv.logs)
+    again = Reports(srv.s.device_reports_file)
+    assert again.get(MAC)["report"]["board"]["rssi"] == -52
+
+
+def test_status_facts_cover_firmware_wifi_uptime_hearing_and_music(server):
+    srv = server()
+    srv.reports.put(MAC, REPORT, at=time.time() - 2 * 3600 - 300)
+    today = time.strftime("%Y-%m-%d")
+    rows = [{"device": MAC, "t": f"{today} 19:48:34", "outcome": "command:home", "level": 0.006, "noise": 0.001},
+            {"device": MAC, "t": f"{today} 19:49:00", "outcome": "llm", "level": 0.004, "noise": 0.001},
+            {"device": MAC, "t": f"{today} 19:50:00", "outcome": "not sure, asked again", "level": 0.002, "noise": 0.001},
+            {"device": MAC, "t": f"{today} 19:51:00", "outcome": "ignored", "level": 0.001, "noise": 0.001},
+            {"device": "other", "t": f"{today} 19:52:00", "outcome": "llm", "level": 0.01, "noise": 0.001},
+            {"device": MAC, "t": "2000-01-01 10:00:00", "outcome": "llm", "level": 0.01, "noise": 0.001}]
+    with open(srv.s.speaker_metrics_file, "w") as f:
+        f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    srv.music[MAC].on, srv.music[MAC].now, srv.music[MAC].level = True, "Test FM", 0.35
+    facts = srv.assistant.ctx.skills["speaker_status"].facts(MAC)
+    for want in ("version 2.6.0", "built 2026-12-06 19:58", "started 2 h 5 min ago", "-52 dBm, strong",
+                 "channel 6", "3 requests today, 1 of them too unclear", "1 sounds ignored", "Test FM at 35%"):
+        assert want in facts, (want, facts)
+
+
+def test_status_without_a_report_says_how_to_get_one(server):
+    facts = server().assistant.ctx.skills["speaker_status"].facts(MAC)
+    assert "unplug it and plug it back in" in facts and "Hearing: nothing heard yet today" not in facts
+
+
+def test_the_status_tool_is_offered_to_the_model_only_for_speakers(server):
+    srv = server()
+    skill = srv.assistant.ctx.skills["speaker_status"]
+    skill.source = device_ws.SOURCE_PREFIX + MAC
+    assert [t.name for t in skill.tools()] == ["speaker_status"]
+    assert "version" in skill.tools()[0].fn() or "unplug" in skill.tools()[0].fn()
+    skill.source = "headset"
+    assert skill.tools() == []
+
+
+class _StallingContainer(_Container):
+    """Plays, goes quiet for 2.5 s (a station stalling), then plays again."""
+
+    def demux(self, stream):
+        for i in range(20):
+            yield _TonePacket(0.1)
+        time.sleep(2.5)
+        for i in range(600):
+            yield _TonePacket(0.1)
+
+
+def test_a_stalling_station_keeps_the_stream_alive_with_silence(server, monkeypatch):
+    """2026-12-06: the speaker hangs up on a stream silent ~5 s; it left while a dead station timed out, before the
+    "...stopped, playing ..." note. While nothing comes from the station, silence keeps the stream going."""
+    fake_av(monkeypatch)
+    sys.modules["av"].open = lambda url, timeout=None: _StallingContainer()
+    srv = server(texts=["What time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        player = srv.assistant._players[device_ws.SOURCE_PREFIX + MAC]
+        await asyncio.to_thread(player.play, "http://slow.example/stream", "Slow FM")
+        await _ask(ws)
+        note, got = await notified(ws)
+        await ws.close()
+        resp = await client.get(urlparse(note["audio_url"]).path)
+        data, arrivals, t0 = b"", [], time.time()
+        async for chunk in resp.content.iter_chunked(512):
+            data += chunk
+            arrivals.append(time.time() - t0)
+            if time.time() - t0 > 3.5:
+                break
+        resp.close()
+        return data, arrivals
+    data, arrivals = run(srv, scenario)
+    gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
+    assert max(gaps) < 1.0, max(gaps)  # bytes kept coming through the 2.5 s stall
+    levels = _stream_levels(data)
+    first_quiet = next(i for i, x in enumerate(levels) if i > 5 and x < 0.01)
+    assert any(x > 0.03 for x in levels[first_quiet:]), "the station's music came back after the silence"
+
+
+def test_leaving_during_a_station_hand_off_stops_the_music():
+    """2026-12-06: the speaker left while a dead station was being replaced; the next station then started after an
+    unrelated question ("what time is it?"), out of nowhere for the listener."""
+    from voiceloop.frontends import device_music
+    m = device_music.DeviceMusic("x", log=lambda s: None)
+    m.on, m.now, m.last_sound = True, "Next FM", time.time()
+    m._left("Dead FM", handing_off=True)
+    assert not m.on
+
+
+def test_jarvis_over_an_answer_is_a_new_wake(server):
+    """2026-12-06 live: "Jarvis" interrupted an answer; its tail came through as "Jervis.", was answered (memory then
+    learned "the user has a son named Jervis") and the follow-up cap ignored the next "Jarvis". An interruption by the
+    wake word is a wake: the lone wake word is not answered, and the question after it is, cap or not."""
+    srv = server(texts=["What is this?", "And that?", "And this one?", "Jervis.", "What's your Wi-Fi?"],
+                 replies=["A.", "B.", "Once upon a time, a long story.", "Yes?", "Medium."], tts_s=0.3)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        for _ in range(3):  # the question and two follow-ups: the cap is reached
+            await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))
+            await collect(ws, timeout=1.5)
+        await ws.send_str(json.dumps({"type": "abort", "reason": "wake_word_detected"}))
+        await send_audio(ws, np.concatenate([speech(0.45), silence(0.8)]))
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))
+        return await collect(ws, timeout=1.5)
+    got = run(srv, scenario)
+    asked = [c[-1]["content"] if isinstance(c, list) else c for c in srv.assistant.llm.calls]
+    assert len(srv.assistant.llm.calls) == 4, asked  # not "Jervis."
+    assert "stt:What's your Wi-Fi?" in kinds(got)

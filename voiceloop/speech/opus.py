@@ -3,10 +3,16 @@
 import ctypes
 import ctypes.util
 import os
+import platform
+import sys
 
 import numpy as np
 
 APPLICATION_AUDIO = 2049  # speech and music; the voice we send
+SET_BITRATE, GET_BITRATE = 4002, 4003
+# opus_encoder_ctl is variadic. On Apple Silicon, variadic arguments go on the stack, and ctypes passes them in
+# registers: six unused ints fill the remaining argument registers so the real value lands on the stack.
+_VARIADIC_PAD = 6 if sys.platform == "darwin" and platform.machine() == "arm64" else 0
 _PATHS = ["/opt/homebrew/lib/libopus.dylib", "/usr/local/lib/libopus.dylib"]
 _lib = None
 
@@ -62,13 +68,25 @@ class Decoder:
 class Encoder:
     """float32 mono at `rate` -> Opus packets of `frame_ms` each (the last one padded with silence)."""
 
-    def __init__(self, rate=24000, frame_ms=60):
+    def __init__(self, rate=24000, frame_ms=60, bitrate=None):
         err = ctypes.c_int()
         self.state = lib().opus_encoder_create(rate, 1, APPLICATION_AUDIO, ctypes.byref(err))
         if err.value != 0 or not self.state:
             raise RuntimeError(f"opus encoder: error {err.value}")
+        if bitrate:  # default (None): libopus picks ~21-25 kbps at 24 kHz mono, fine for voice, thin for music
+            self._ctl(SET_BITRATE, ctypes.c_int(bitrate))
+            got = ctypes.c_int()
+            self._ctl(GET_BITRATE, ctypes.byref(got))
+            if got.value != bitrate:
+                raise RuntimeError(f"opus encoder: asked for {bitrate} bps, got {got.value}")
         self.frame = rate * frame_ms // 1000
         self.out = (ctypes.c_ubyte * 4000)()
+
+    def _ctl(self, request, arg):
+        n = lib().opus_encoder_ctl(ctypes.c_void_p(self.state), ctypes.c_int(request),
+                                   *[ctypes.c_int(0)] * _VARIADIC_PAD, arg)
+        if n != 0:
+            raise RuntimeError(f"opus encoder ctl {request}: error {n}")
 
     def frames(self, audio):
         pcm = (np.clip(np.asarray(audio, np.float32), -1, 1) * 32767).astype(np.int16)

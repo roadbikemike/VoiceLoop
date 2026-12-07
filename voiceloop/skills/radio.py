@@ -275,7 +275,7 @@ class Radio(Skill):
             if after == before:
                 return ("That's as loud as I can play it; turn up the speaker for more." if kind == "louder"
                         else "That's as quiet as it goes.")
-            return "Louder." if kind == "louder" else "Quieter."
+            return ""  # the change itself is the answer: back to the music at once (founder, 2026-12-06)
         query, stations, i = self.results.get(source, ("", [], -1))
         return self._start(source, p, query, stations, i + 1, f"That was the last {query} station I found.")
 

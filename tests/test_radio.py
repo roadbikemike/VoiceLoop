@@ -156,7 +156,7 @@ def test_tools(setup):
     r.source = "headset"
     assert [t.name for t in r.tools()] == ["radio_play", "radio_control"]
     assert r._tool_play("Jazz") == "Playing Jazz24."
-    assert r._tool_control("louder") == "Louder." and player.level == pytest.approx(0.65)
+    assert r._tool_control("louder") == "" and player.level == pytest.approx(0.65)
     assert r._tool_control("what") == "This is Jazz24."
     assert r._tool_control("stop") == "" and not player.playing  # silent: no words
     assert r._tool_control("louder") == "Nothing is playing, so there was nothing to change."
@@ -191,7 +191,7 @@ def test_next_stop_what(setup):
     r.commands(T("play 80s music"))
     assert r.commands(T("What's playing?")) == "This is Heart 80s."
     assert r.commands(T("something else")) == "Playing 80s Drive."  # next in the same search, not the one playing
-    assert r.commands(T("turn it up")) == "Louder."
+    assert r.commands(T("turn it up")) == ""
     assert r.commands(T("Stop the music.")) == ""  # stopping is silent
     assert not player.playing
 
