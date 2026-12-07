@@ -5,7 +5,8 @@ A skill is one file in voiceloop/skills/ that defines `SKILL = <its class>`. Eve
     commands(turn)        -> str | None  handle the request in code (fast, can't be skipped by the model)
     tools()               -> [Tool]      functions the language model may call
     prompt()              -> str         a section added to the system prompt
-    before_llm(turn)                     runs before the model, e.g. search first for "latest ..." questions
+    before_llm(turn)      -> str | None  runs before the model, e.g. search first for "latest ..." questions; a
+                                         reply here ends the turn without the model (an action the router found)
     check(turn, sentence) -> str | None  each sentence the model writes, before it is spoken: return a
                                          correction to say instead (the rest of that answer is dropped)
     after_turn(turn, reply)              runs in the background after the reply, e.g. learn facts
@@ -60,6 +61,10 @@ class Context:
 class Skill:
     name = ""
     priority = 50           # commands are tried in priority order (lower first)
+    # How often prompt() changes: 0 rarely (fixed text), higher = more often. Sections are placed in this order, so
+    # a change re-processes only what follows it: Ollama reuses an unchanged prompt start, and a change near the top
+    # re-reads the whole ~4,500-token prompt (4.6 s instead of 0.55 s, measured 2026-12-07).
+    prompt_changes = 0
 
     def __init__(self, ctx: Context):
         self.ctx = ctx

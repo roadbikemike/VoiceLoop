@@ -19,7 +19,7 @@ from . import config as config_mod
 from .base import Context, Notice, Said
 from .db import DB, now_text
 from .llm import LLM
-from .skills import load_skills
+from .skills import _route, load_skills
 from .speech.spoken import NO_SPLIT
 
 INSTRUCTIONS = os.path.join(os.path.dirname(__file__), "instructions.md")  # how the model should behave; plain text
@@ -131,10 +131,15 @@ class SentenceSplitter:
                 self.buf = self.buf[m.end():]
                 continue
             if not self.started and not out and self.first_clause_words:
-                c = re.search(r"^(.*?(?:[,;:]|\s[-\u2014]))\s+(.*)$", self.buf, re.S)
-                if c and len(c.group(1).split()) >= self.first_clause_words:
-                    out.append(c.group(1).strip())
-                    self.buf = c.group(2)
+                # The first clause long enough to be worth saying alone. "Yes," is too short, so the piece runs on to
+                # the next break: "Yes, dogs can eat tuna in moderation," instead of waiting for the whole sentence
+                # (live 2026-12-07: a 27-word first sentence, 5.8 s to the first word).
+                for c in re.finditer(r"(?:[,;:]|\s[-\u2014])(?=\s)", self.buf):
+                    head = self.buf[:c.end()]
+                    if len(head.split()) >= self.first_clause_words:
+                        out.append(head.strip())
+                        self.buf = self.buf[c.end():].lstrip()
+                        break
             break
         self.started = self.started or bool(out)
         return out
@@ -197,9 +202,16 @@ class Assistant:
     def start(self, warm=True):
         """Load the model and start skills' background work (e.g. the timer clock)."""
         if warm:
-            self.llm.warm(self.system_prompt())
+            self.warm()
         for s in self.skills:
             s.start()
+
+    def warm(self):
+        """One one-token request with the prompt and tools a real question sends now: keeps the model's memory in
+        use and its processed prompt start fresh. Nothing is saved or said."""
+        specs = [t.spec() for t in self.tools().values()] if self.settings.use_tools else []
+        self.llm.warm(self.system_prompt(), specs)
+        _route.warm(self.llm)  # the per-turn router's fixed opening, so its prompt read is short too
 
     def conversation(self, source):
         return Conversation(self, source)
@@ -240,7 +252,8 @@ class Assistant:
         so the clock (changes every minute) goes at the very end."""
         home = (f" The user lives in {self.settings.home_city}; use it when they don't name a place."
                 if self.settings.home_city else "")
-        parts = [SYSTEM + home] + [p for p in (s.prompt() for s in self.skills) if p]
+        ordered = sorted(self.skills, key=lambda s: s.prompt_changes)  # stable: same order within a level
+        parts = [SYSTEM + home] + [p for p in (s.prompt() for s in ordered) if p]
         parts.append(f"Right now it is {time.strftime('%A, %B %-d, %Y')}, {time.strftime('%-I:%M %p')}.")
         return "\n\n".join(parts)
 
@@ -254,22 +267,27 @@ class Assistant:
         turn = Turn(self, conversation, text, think, on_sentence, cancel)
         reply = Reply()
 
+        def done_in_code(answer, skill):
+            reply.text, reply.handled_by = answer, f"command:{skill.name}"
+            reply.first_word_at, reply.first_word_s = time.time(), time.time() - t0
+            if on_text:
+                on_text(answer)
+            if on_sentence:
+                on_sentence(answer)
+            conversation.history.append({"role": "assistant", "content": answer})
+            return self._finish(turn, reply)
+
         for s in sorted(self.skills, key=lambda s: s.priority):
             answer = s.commands(turn)
             if answer is not None:
-                reply.text, reply.handled_by = answer, f"command:{s.name}"
-                reply.first_word_at, reply.first_word_s = time.time(), time.time() - t0
-                if on_text:
-                    on_text(answer)
-                if on_sentence:
-                    on_sentence(answer)
-                conversation.history.append({"role": "assistant", "content": answer})
-                return self._finish(turn, reply)
+                return done_in_code(answer, s)
 
         if think:
             turn.say("Let me think about that.")
         for s in self.skills:
-            s.before_llm(turn)
+            answer = s.before_llm(turn)
+            if answer is not None:  # the per-turn router found a request this skill carries out in code
+                return done_in_code(answer, s)
         if (not think and self.settings.think_budget_s > 0 and not turn.tools_used and needs_thought(text)):
             turn.think = "budget"  # a few seconds of thought, then answer with what it worked out
             reply.handled_by = "llm+think"

@@ -41,6 +41,8 @@ Rules:
   states nothing about the user: watching a house's price does not mean they own it, and choosing Telegram for a
   watch is not a preference.
 - If a statement is split across two lines (for example a list that was cut off), combine them.
+- This is speech recognition in a room: a lone word or name with nothing around it is usually a misheard wake word
+  or noise, not a statement. Never make a person, pet or fact out of it.
 - Write each fact as one short standalone sentence. Use the user's name if the notes give it, otherwise "The user".
 - If a new fact corrects or replaces an existing note, copy that note's text into "replaces", else use "".
 - Categories: you (name, job, location, health), family (spouse, kids, pets, friends), preferences, home (rooms,
@@ -48,6 +50,17 @@ Rules:
 {explicit}Return {{"facts": []}} when there is nothing to save."""
 EXPLICIT = ("- The user asked you to save this explicitly: save what they asked, even if it seems minor or "
             "temporary.\n")
+
+
+def fragment(said):
+    """The latest words are a fragment (under 3 words) that doesn't finish a sentence cut off just before ("a
+    daughter named..." / "Lauren." is a real fact). Live 2026-12-06 on the room speaker: wake-word tails and misheard
+    bits became family ("play classic rock. / Dhali" -> a dog named Dhali; "Status report. / Jervis." -> a son)."""
+    last = said[-1].strip()
+    if len(last.split()) >= 3:
+        return False
+    before = said[-2].strip() if len(said) > 1 else ""
+    return not before.endswith(("...", "…"))
 
 
 def words(text):
@@ -78,6 +91,7 @@ def explicit_request(text):
 
 class Memory(Skill):
     name = "memory"
+    prompt_changes = 2  # a new or changed note
     priority = 20
 
     def enabled(self):
@@ -224,6 +238,8 @@ class Memory(Skill):
         said = turn.conversation.user_texts()[-2:]
         if sum(len(x.split()) for x in said) < 3 or all(is_question(x) for x in said):
             return  # questions state no facts (the extractor once saved "has children" from "what are my kids' names?")
+        if fragment(said):
+            return
         for status, fact in self.learn(said):
             if status == "added":
                 self.ctx.log(f"[learned: {fact}]")

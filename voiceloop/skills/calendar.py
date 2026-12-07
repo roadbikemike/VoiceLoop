@@ -79,6 +79,7 @@ def next_dates_text(notes, today):
 
 class Calendar(Skill):
     name = "calendar"
+    prompt_changes = 1  # today's date (daily) and dates from notes
 
     def __init__(self, ctx):
         super().__init__(ctx)

@@ -92,6 +92,7 @@ def change_text(subject, old, new):
 
 class Watches(Skill):
     name = "watches"
+    prompt_changes = 3  # each check updates a watched value
     priority = 13
 
     def __init__(self, ctx):

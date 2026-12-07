@@ -63,8 +63,11 @@ class FakeLLM:
         self.last_prompt = prompt
         return self.json_reply(prompt) if callable(self.json_reply) else self.json_reply
 
-    def warm(self, system=None):
-        pass
+    def warm(self, system=None, tools=()):
+        self.warmed = getattr(self, "warmed", []) + [(system, list(tools))]
+
+    def warm_prefix(self, text):
+        self.prefixes = getattr(self, "prefixes", []) + [text]
 
 
 def weather_router(prompt):  # decides weather and web, as the model does

@@ -162,3 +162,13 @@ def test_extract_explicit_correction_and_known(live_mem):
     live_mem.add("Sam's wife is Robin", "family")
     found = live_mem.extract(["My wife's name is Robin."])
     assert not found or all(live_mem.add(f["fact"])[0] == "duplicate" for f in found)
+
+
+def test_fragments_are_not_learned_from_unless_they_finish_a_cut_off_sentence():
+    """Live 2026-12-06: "play classic rock. / Dhali" became a dog named Dhali, "Status report. / Jervis." a son."""
+    from voiceloop.skills.memory import fragment
+    assert fragment(["play classic rock.", "Dhali"])
+    assert fragment(["Status report.", "Jervis."])
+    assert fragment(["Jervis."])
+    assert not fragment(["Can you note that I have a son named Jacob, a daughter named...", "Lauren."])
+    assert not fragment(["What time is it?", "We also have a dog named Harley."])

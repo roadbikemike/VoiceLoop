@@ -64,6 +64,10 @@ Expectation: two mics are not Alexa's seven. Expect a modest gain, not Alexa-lev
 - **Batch with the next firmware build (founder, 2026-12-06):** no water-drop sound when a stream starts.
   `StartNotification()` in `main/application.cc` plays `OGG_POPUP` before every notify stream (after "Playing ...",
   and every time music resumes). Skip only that call; keep the drop after "Jarvis" (the cue to speak).
+- **Red idle blink (2026-12-06, after a server restart):** `HasError()` set by a failed send
+  (`websocket_protocol.cc` SendText -> SERVER_ERROR). It cleared on each connect and came back after each conversation;
+  a board reboot cleared it. If it returns in normal use: capture "Failed to send text" from the serial log, then fix
+  the close on the server or skip the error on an intentional close (batch with the next firmware build).
 - **Voice volume**, one volume for voice and music that persists (firmware `set_volume` over MCP; saved in NVS).
   Designed, not built.
 - **Usage now:** "Jarvis", wait for the water-drop sound to end, then speak. Keep the speaker away from computers and fans.

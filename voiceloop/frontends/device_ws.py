@@ -654,6 +654,49 @@ async def until(aw, stop):
     return None
 
 
+SLOW_WARM_S = 1.5  # a warm-up step slower than this means the Mac had swapped it out: worth a log line
+BENCH_LOCK = os.path.join(config.HERE, "data", "bench.lock")  # tools/model_bench.py is testing another model
+
+
+def benchmarking(path=None, max_age_s=6 * 3600):
+    """While the model bench runs, warming the live model would throw the model under test out of memory. A lock
+    older than the longest bench is stale (a crashed run) and is ignored."""
+    path = path or BENCH_LOCK
+    try:
+        return time.time() - os.path.getmtime(path) < max_age_s
+    except OSError:
+        return False
+
+
+def warm_once(server, assistant, stt, tts, log):
+    """Whisper on a second of silence, the voice on two words (thrown away), one one-token model request with the
+    real prompt and tools. Measured 2026-12-07: after a quiet night the Mac had swapped these out (32 GB, the model
+    holds ~25), and the first command took 8 s to transcribe and the first answer 20 s. Skipped while a speaker is
+    talking to us. Returns {step: seconds} or None if skipped."""
+    if benchmarking():
+        return None
+    took = {}
+    for name, step in (("whisper", stt.warm), ("voice", tts.warm), ("model", assistant.warm)):
+        if server.sessions:
+            return None
+        t = time.time()
+        try:
+            step()
+        except Exception as e:
+            log(f"[keep-warm: {name} failed: {e}]")
+            return None
+        took[name] = time.time() - t
+    if max(took.values()) > SLOW_WARM_S:
+        log("[keep-warm: " + ", ".join(f"{k} {v:.1f}s" for k, v in took.items()) + " (had been swapped out)]")
+    return took
+
+
+def keep_warm(server, assistant, stt, tts, minutes, log, stop=None):
+    stop = stop or threading.Event()
+    while not stop.wait(minutes * 60):
+        warm_once(server, assistant, stt, tts, log)
+
+
 def main():
     from ..speech.stt import STT
     from ..speech.tts import TTS
@@ -669,6 +712,9 @@ def main():
     tts.warm()
     server = DeviceServer(s, assistant, stt, tts)
     assistant.start()
+    if s.keep_warm_min > 0:
+        threading.Thread(target=keep_warm, args=(server, assistant, stt, tts, s.keep_warm_min, assistant.log),
+                         daemon=True).start()
     if with_headset:
         from . import audio_io
         if audio_io.has_input():

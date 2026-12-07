@@ -38,6 +38,8 @@ class Settings:
     device_host: str = "0.0.0.0"      # listen on every network; firewall it to the speakers' network
     device_ids: list = field(default_factory=list)  # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
     speaker_metrics_file: str = os.path.join(HERE, "data", "speaker_metrics.jsonl")  # per utterance: level, noise, confidence, outcome (no audio); "" = off
+    keep_warm_min: float = 5          # room-speaker server: refresh Whisper, the voice and the model every N minutes so the
+                                      # Mac doesn't swap them out while idle (8 s + 20 s first answer, 2026-12-07); 0 = off
     device_reports_file: str = os.path.join(HERE, "data", "device_reports.json")  # each speaker's last start-up report (firmware, Wi-Fi), for "speaker status"; "" = off
     device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech

@@ -27,4 +27,5 @@ class STT:
         return r["text"].strip(), conf
 
     def warm(self):
-        self._whisper.transcribe(np.zeros(RATE, np.float32), path_or_hf_repo=self.repo)
+        with self.lock:
+            self._whisper.transcribe(np.zeros(RATE, np.float32), path_or_hf_repo=self.repo)

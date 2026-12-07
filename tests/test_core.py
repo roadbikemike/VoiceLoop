@@ -169,6 +169,12 @@ def test_short_first_clause_is_not_split():
     assert SentenceSplitter(4).feed("Prices rose to 1,000 dollars ") == []  # no space after the comma
 
 
+def test_a_too_short_first_clause_runs_on_to_the_next_break():
+    s = SentenceSplitter(first_clause_words=4)
+    assert s.feed("Yes, dogs can eat tuna in moderation, but") == ["Yes, dogs can eat tuna in moderation,"]
+    assert s.feed(" not too often. Next") == ["but not too often."]
+
+
 def test_fit_history_drops_old_results_and_turns():
     h = []
     for i in range(12):
@@ -283,3 +289,35 @@ def test_said_tool_result_is_the_reply(tmp_path):  # live 2026-11-30: "I'm playi
     r = a.handle("play grateful dead", a.conversation("chat"), on_sentence=said.append)
     assert said == ["Playing Grateful Dead Radio - WGDR."] and r.text == "Playing Grateful Dead Radio - WGDR."
     assert len(a.llm.calls) == 1  # the model was not asked to word it
+
+
+def test_prompt_sections_that_change_go_last(settings):
+    """Ollama reuses an unchanged prompt start: a section that changes often placed early made Ollama re-read the
+    whole prompt (one new memory fact: 4.6 s instead of 0.6 s, 2026-12-07)."""
+    from voiceloop.base import Skill
+
+    def skill(name, text, changes):
+        cls = type(name, (Skill,), {"name": name, "prompt_changes": changes, "prompt": lambda self: text})
+        return cls(None)
+
+    a = Assistant(settings, db=DB(settings.db_path), llm=FakeLLM(), log=lambda m: None,
+                  skills=[skill("music", "MUSIC", 4), skill("fixed", "FIXED", 0), skill("notes", "NOTES", 2)])
+    p = a.system_prompt()
+    assert p.index("FIXED") < p.index("NOTES") < p.index("MUSIC") < p.index("Right now it is")
+
+
+def test_a_before_llm_reply_ends_the_turn_without_the_model(settings):
+    from voiceloop.base import Skill
+
+    class Acts(Skill):
+        name = "acts"
+
+        def before_llm(self, turn):
+            return "Done."
+
+    llm = FakeLLM(["The model should not be asked."])
+    a = Assistant(settings, db=DB(settings.db_path), llm=llm, log=lambda m: None, skills=[Acts(None)])
+    said = []
+    r = a.handle("up.", a.conversation("t"), on_sentence=said.append)
+    assert (r.text, r.handled_by, said) == ("Done.", "command:acts", ["Done."])
+    assert not getattr(llm, "calls", [])

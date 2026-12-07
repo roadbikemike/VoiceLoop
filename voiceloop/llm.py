@@ -8,10 +8,10 @@ class LLM:
     def __init__(self, model, url="http://localhost:11434", num_ctx=8192):
         self.model, self.url, self.num_ctx = model, url.rstrip("/"), num_ctx
 
-    def _request(self, body, timeout):
+    def _request(self, body, timeout, path="/api/chat"):
         body = {"model": self.model, "keep_alive": -1, **body,
                 "options": {"num_ctx": self.num_ctx, **body.get("options", {})}}
-        req = urllib.request.Request(self.url + "/api/chat", json.dumps(body).encode(),
+        req = urllib.request.Request(self.url + path, json.dumps(body).encode(),
                                      {"Content-Type": "application/json"})
         return urllib.request.urlopen(req, timeout=timeout)
 
@@ -34,10 +34,21 @@ class LLM:
                             "messages": [{"role": "user", "content": prompt}]}, timeout) as r:
             return json.loads(json.loads(r.read())["message"]["content"])
 
-    def warm(self, system=None):
-        """Load the model now, with the same settings real requests use. Given the system prompt, Ollama also
-        keeps it processed, so the first question doesn't wait for it (it reuses a matching prompt start)."""
+    def warm_prefix(self, text):
+        """Process a user message that will start with `text` (the fixed part of a prompt), so later prompts starting
+        the same way resume right after it. This model (hybrid, llama.cpp) resumes only from saved points ~4 and
+        ~516 tokens before the end of an earlier prompt; a prompt that differs in its last few dozen tokens re-read
+        ~516 of them each time (0.48 s for the router), 0.15 s once this point exists (measured 2026-12-07). Sent raw
+        in Qwen's chat format: if the format ever differs, nothing breaks, the gain is just lost."""
+        with self._request({"stream": False, "raw": True, "prompt": "<|im_start|>user\n" + text,
+                            "options": {"num_predict": 1}}, 300, path="/api/generate") as r:
+            r.read()
+
+    def warm(self, system=None, tools=()):
+        """Load the model now, with the same settings real requests use. Given the system prompt and the tools a
+        real request sends, Ollama also keeps that prompt start processed, so the next question doesn't wait for
+        it (it reuses a matching prompt start; the tools are part of it)."""
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": "Say ready."}]
-        with self._request({"stream": False, "think": False, "options": {"num_predict": 5},
-                            "messages": msgs}, 300) as r:
+        with self._request({"stream": False, "think": False, "options": {"num_predict": 1},
+                            "messages": msgs, "tools": list(tools)}, 300) as r:
             r.read()

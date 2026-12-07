@@ -379,3 +379,51 @@ def test_a_garbled_wake_word_before_a_full_command_still_works(setup):
     r, player = setup
     r.commands(T("play jazz"))
     assert r.commands(T("Carver, stop the music.")) == "" and not player.playing
+
+
+# ----- requests the phrases miss, carried out from the per-turn router's decision (2026-12-07) -----
+def routed(text, music, kind=""):
+    t = T(text)
+    t.decision = {"music": music, "music_kind": kind}  # what _route.decide(turn) would have returned
+    return t
+
+
+def test_router_turns_a_garbled_up_into_louder(setup):
+    r, p = setup
+    p.now = "Heart 80s"
+    assert r.before_llm(routed("up.", "louder")) == ""  # done, silently, before the model could claim it
+    assert p.level == pytest.approx(0.65)
+
+
+def test_router_quieter_for_its_blasting(setup):
+    r, p = setup
+    p.now = "Heart 80s"
+    assert r.before_llm(routed("Ugh, it's blasting.", "quieter")) == ""
+    assert p.level == pytest.approx(0.35)
+
+
+def test_router_plays_what_whisper_garbled(setup):
+    r, p = setup
+    assert r.before_llm(routed("Clay Jazz.", "play", "jazz")) == "Playing Jazz24."
+    assert p.now == "Jazz24"
+
+
+def test_router_not_found_leaves_it_to_the_model(setup):
+    r, p = setup
+    assert r.before_llm(routed("Play polka dubstep", "play", "polka dubstep")) is None
+    assert p.now is None
+
+
+def test_router_none_or_no_player_does_nothing(setup):
+    r, p = setup
+    p.now = "Heart 80s"
+    assert r.before_llm(routed("what's the weather", "none")) is None
+    t = routed("up.", "louder")
+    t.source = "chat"  # no player on this front end
+    assert r.before_llm(t) is None
+    assert p.level == 0.5
+
+
+def test_router_louder_with_nothing_playing_goes_to_the_model(setup):
+    r, p = setup
+    assert r.before_llm(routed("turn it up", "louder")) is None

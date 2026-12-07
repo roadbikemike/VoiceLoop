@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 
 from ..base import Notice, Said, Skill, Tool
+from ._route import decide
 
 HOSTS = ("de1.api.radio-browser.info", "de2.api.radio-browser.info", "fi1.api.radio-browser.info")
 AGENT = "VoiceLoop/0.1"
@@ -221,6 +222,7 @@ class PlayError(RuntimeError):
 
 class Radio(Skill):
     name = "radio"
+    prompt_changes = 4  # music starting, stopping or changing station
     priority = 15  # after timers and reminders ("remind me to play ..."), before memory and home ("turn off the radio")
 
     def __init__(self, ctx):
@@ -336,7 +338,24 @@ class Radio(Skill):
 
     # ----- the model's side -----
     def before_llm(self, turn):
+        """A music request the phrases above missed ("up.", "it's blasting", "clay pink floyd") is carried out here,
+        from the shared per-turn router's decision, so the model never gets to say it did it without doing it
+        (traps R7/R9 and live 2026-12-06: "I'll turn the music down for you now", nothing changed)."""
         self.source = turn.source  # the tools act on the front end that asked
+        if self.player(turn.source) is None:
+            return None
+        decision = decide(turn)
+        action = decision and decision.get("music")
+        if not action or action == "none":
+            return None
+        self.ctx.log(f"[radio: the router heard {action}{' ' + decision['music_kind'] if decision['music_kind'] else ''}]")
+        if action == "play":
+            query = normalize(decision["music_kind"].lower().split())
+            if not query:
+                return None
+            reply = self.control(turn.source, "play", query)
+            return None if reply.startswith(NOT_FOUND) else reply  # not found: the model may try other words
+        return self.control(turn.source, action)  # None (e.g. "louder" with nothing playing): the model answers
 
     def tools(self):
         """Live 2026-11-30: "Turn it out." (misheard "turn it up") and "up." reached a model with no radio controls
