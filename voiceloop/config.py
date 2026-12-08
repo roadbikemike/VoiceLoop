@@ -63,6 +63,8 @@ class Settings:
     no_speech_s: float = 5.0          # give up if you say nothing after the chime
     max_s: float = 20.0               # longest question
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
+    close_after_answer: bool = True   # an answer ends the conversation unless it asked you something (a TV in the room kept it open)
+    barge_in_needs_wake: bool = True  # while it is answering, only "Jarvis ..." interrupts, not any speech (a TV cut answers off)
     followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
     followup_min_confidence: float = -1.0  # ...and Whisper at least this sure (avg log-prob; 0 = certain)
     min_confidence: float = -1.0      # the words after "Jarvis" below this (Whisper guessing): "Sorry, I didn't catch that"

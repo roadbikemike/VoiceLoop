@@ -224,6 +224,7 @@ def test_own_voice_is_not_an_interruption_but_stop_is(server):
     # The echo canceller leaves some of our voice in the mic: heard words that are mostly ours are ignored.
     srv = server(texts=["What's the news?", "the news today is quiet", "Stop."], replies=["The news today is quiet."],
                  tts_s=4.0)
+    srv.s.close_after_answer = srv.s.barge_in_needs_wake = False  # this test is about the older follow-up / speech barge-in behaviour
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -445,6 +446,7 @@ def test_stop_does_not_resume_and_a_new_volume_does(server, monkeypatch):
 def test_chatter_without_jarvis_ends_the_conversation_after_two_answers(server, monkeypatch):
     srv = server(texts=["What is this?", "Come on, let's go.", "Hey, over here.", "And another thing."],
                  replies=["A.", "B.", "C.", "D."])
+    srv.s.close_after_answer = srv.s.barge_in_needs_wake = False  # this test is about the older follow-up / speech barge-in behaviour
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -518,6 +520,7 @@ def test_stop_music_over_an_answer_reaches_the_radio(server, monkeypatch):
     """2026-12-06: "Stop music" interrupted an answer, only stopped the voice, and the music came back."""
     fake_av(monkeypatch)
     srv = server(texts=["Stop music."], replies=["x"])
+    srv.s.close_after_answer = srv.s.barge_in_needs_wake = False  # this test is about the older follow-up / speech barge-in behaviour
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -595,6 +598,7 @@ def test_without_wake_word_audio_the_first_words_are_answered_and_count_as_addre
     connection itself is the wake. The first words are a question to me, not a follow-up."""
     srv = server(texts=["Turn off the kitchen lights.", "Thanks a lot.", "And the porch.", "And the garage."],
                  replies=["A.", "B.", "C.", "D."])
+    srv.s.close_after_answer = srv.s.barge_in_needs_wake = False  # this test is about the older follow-up / speech barge-in behaviour
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -909,6 +913,7 @@ def test_jarvis_over_an_answer_is_a_new_wake(server):
     wake word is a wake: the lone wake word is not answered, and the question after it is, cap or not."""
     srv = server(texts=["What is this?", "And that?", "And this one?", "Jervis.", "What's your Wi-Fi?"],
                  replies=["A.", "B.", "Once upon a time, a long story.", "Yes?", "Medium."], tts_s=0.3)
+    srv.s.close_after_answer = srv.s.barge_in_needs_wake = False  # this test is about the older follow-up / speech barge-in behaviour
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -949,3 +954,51 @@ def test_the_voice_level_turns_answers_down_but_not_the_music(server):
     srv.s.voice_level = 0.5
     assert full > 0 and abs(np.max(np.abs(srv.voice("Noon."))) - full * 0.5) < 1e-6
     assert srv.music[MAC].level == 0.5  # the music level is its own
+
+
+def test_tv_speech_cannot_interrupt_an_answer_but_jarvis_can(server):
+    """2026-12-07: TV lines cut the weather answer off and were answered as the next question."""
+    srv = server(texts=["What's the news?", "I'm gonna fire some freaks.", "Jarvis, stop."], replies=["The news is quiet."],
+                 tts_s=4.0)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        got = await collect(ws, timeout=0.5)
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]), realtime=True)  # the TV
+        await asyncio.sleep(0.3)
+        assert not any(isinstance(m, dict) and m.get("state") == "stop" for m, _ in got)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]), realtime=True)  # "Jarvis, stop."
+        return got + await collect(ws, timeout=3)
+    got = run(srv, scenario)
+    assert any("not addressed to me" in m for m in srv.logs) and any("interrupted by" in m for m in srv.logs)
+    assert len(srv.assistant.llm.calls) == 1
+
+
+def test_an_answer_closes_the_conversation_unless_it_asked_a_question(server):
+    srv = server(texts=["What's the news?"], replies=["The news is quiet."])
+    srv.s.followup_s = 30.0
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        await collect(ws, timeout=3.0)
+        return await collect(ws, until_stops=99, timeout=2.0)  # far less than followup_s
+    assert "closed" in kinds(run(srv, scenario))
+
+    srv = server(texts=["Play something."], replies=["Which station would you like?"])
+    srv.s.followup_s = 30.0
+
+    async def asked(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        await collect(ws, timeout=3.0)
+        return await collect(ws, until_stops=99, timeout=2.0)
+    assert "closed" not in kinds(run(srv, asked))  # a question stays open for the reply
+
+
+def test_asks_you():
+    assert device_ws.asks_you("Which station would you like?")
+    assert device_ws.asks_you('Did you mean "the porch light?"')
+    assert not device_ws.asks_you("It is sunny. Do you want more? No.")
+    assert not device_ws.asks_you("")

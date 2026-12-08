@@ -55,6 +55,8 @@
 # no_speech_s = 5.0    # give up if you say nothing after the chime
 # max_s = 20.0    # longest question
 # followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
+# close_after_answer = true    # an answer ends the conversation unless it asked you something (TV in the room)
+# barge_in_needs_wake = true   # while answering, only "Jarvis ..." interrupts, not any speech
 # followup_level = 0.5    # a follow-up must be at least this loud vs the voice that woke it
 # followup_min_confidence = -1.0    # ...and Whisper at least this sure (avg log-prob; 0 = certain)
 # min_confidence = -1.0    # the words after "Jarvis" below this (Whisper guessing): "Sorry, I didn't catch that"

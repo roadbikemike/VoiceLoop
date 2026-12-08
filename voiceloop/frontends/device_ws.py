@@ -439,6 +439,10 @@ class DeviceSession:
                 # ("service", 2026-12-06): wait for the question instead of answering it.
                 text = ""
             if talking_over and self.answering():
+                if s.barge_in_needs_wake and not WAKE_RE.match(raw):
+                    self.log(f"(ignored while answering: {raw!r}; not addressed to me)")
+                    self.metric(u, "ignored while answering")
+                    return
                 why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s) or (
                     "our own voice" if echo_of(text, self.said) else "")
                 if why:
@@ -529,11 +533,14 @@ class DeviceSession:
         reply = result.get("r")
         self.metric(u, ("interrupted " if interrupted else "") + (reply.handled_by if reply else "error"),
                     tools=list(reply.tools) if reply else [])
-        if reply and reply.handled_by.startswith("command:") and not interrupted and not self.ws.closed:
-            # A one-shot command (stop the music, a timer, lights) is done: close once it has been said, so the room
-            # (a child talking nearby) is not answered as a follow-up. "Jarvis" starts the next one.
+        command = bool(reply) and reply.handled_by.startswith("command:")
+        # A one-shot command (stop the music, a timer, lights) is done: close once it has been said, so the room
+        # (a child talking nearby) is not answered as a follow-up. "Jarvis" starts the next one. The same for any
+        # answer that did not ask you something (2026-12-07: a TV after the weather answer became the next question).
+        if reply and not interrupted and not self.ws.closed and (
+                command or (self.srv.s.close_after_answer and not asks_you(reply.text))):
             await asyncio.sleep(max(0.0, self.play_until - time.time()) + 0.3)
-            self.log("command done; closing the conversation")
+            self.log("command done; closing the conversation" if command else "answered; closing the conversation")
             asyncio.create_task(self.finish())
         if reply:
             to_audio = first - u.last_voice_at if first else None
@@ -636,6 +643,11 @@ def noise_floor(audio, frame=800):
 
 
 CLIPS_DIR = os.environ.get("VOICELOOP_SAVE_CLIPS", "")  # diagnostics only: save what the speaker sends (off by default)
+
+
+def asks_you(text):
+    """The reply ended with a question to the user, so an answer without "Jarvis" is expected."""
+    return (text or "").rstrip().rstrip("\"')”’ ").endswith("?")
 
 
 def save_clip(u, text, conf):
