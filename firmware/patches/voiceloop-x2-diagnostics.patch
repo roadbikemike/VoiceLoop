@@ -1,0 +1,36 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -635,6 +635,10 @@ void Application::InitializeProtocol() {
+         }
+         if (strcmp(type->valuestring, "notify") == 0) {
+             auto audio_url = cJSON_GetObjectItem(root, "audio_url");
++            // VoiceLoop diagnostics: every notify that arrives, with the state it arrived in
++            ESP_LOGI(TAG, "Notify received in state %d, channel %s, player %s", (int)GetDeviceState(),
++                     protocol_ && protocol_->IsAudioChannelOpened() ? "open" : "closed",
++                     notify_player_.IsBusy() ? "busy" : "free");
+             if (!cJSON_IsString(audio_url) || audio_url->valuestring[0] == '\0') {
+                 ESP_LOGW(TAG, "Notify message requires audio_url");
+                 return;
+@@ -1239,7 +1243,8 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
+         return;
+     }
+     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
+-        ESP_LOGW(TAG, "Ignoring notify message while device is busy");
++        ESP_LOGW(TAG, "Ignoring notify message while device is busy (state %d, player %s)",
++                 (int)GetDeviceState(), notify_player_.IsBusy() ? "busy" : "free");  // VoiceLoop: say why
+         return;
+     }
+ 
+diff --git a/main/boards/common/board.cc b/main/boards/common/board.cc
+--- a/main/boards/common/board.cc
++++ b/main/boards/common/board.cc
+@@ -133,6 +133,8 @@ std::string Board::GetSystemInfoJson() {
+         }
+     */
+     std::string json = R"({"version":2,"language":")" + std::string(Lang::CODE) + R"(",)";
++    // VoiceLoop: why the chip last started, in the startup report (stock has it only in the MCP device status)
++    json += R"("reset_reason":")" + std::string(ResetReasonName(esp_reset_reason())) + R"(",)";
+     json += R"("flash_size":)" + std::to_string(SystemInfo::GetFlashSize()) + R"(,)";
+     json += R"("minimum_free_heap_size":")" + std::to_string(SystemInfo::GetMinimumFreeHeapSize()) +
+             R"(",)";

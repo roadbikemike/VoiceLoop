@@ -1,0 +1,37 @@
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -488,6 +488,10 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+     }
+ 
+     last_detected_wake_word_ = wake_words_[model_index];
++    // VoiceLoop diagnostics: which separated channel the wake word was heard on, and the input level
++    ESP_LOGI(TAG, "Wake channel: %d of %d, volume %.1f dB", result->trigger_channel_id,
++             result->raw_data_channels, result->data_volume);
++    logged_channel_ = -1;
+     // VoiceLoop: keep the AFE running (no reset) and hold what is said next until listening starts
+     preroll_.clear();
+     preroll_seen_ = 0;
+@@ -551,6 +555,11 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+     }
+ 
+     size_t samples = result->data_size / sizeof(int16_t);
++    if (result->trigger_channel_id != logged_channel_) {
++        // VoiceLoop diagnostics: the channel sent to the server, logged at the start and whenever it changes
++        ESP_LOGI(TAG, "Output channel: %d (was %d)", result->trigger_channel_id, logged_channel_);
++        logged_channel_ = result->trigger_channel_id;
++    }
+     output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);
+     // VoiceLoop: one frame per fetch at most while a pre-roll backlog drains. The encode queue holds two frames and
+     // drops the oldest, so a burst would lose audio. A fetch (512 samples) is shorter than a frame (960), so live audio
+diff --git a/main/audio/engines/afe_audio_engine.h b/main/audio/engines/afe_audio_engine.h
+--- a/main/audio/engines/afe_audio_engine.h
++++ b/main/audio/engines/afe_audio_engine.h
+@@ -95,6 +95,7 @@ private:
+     // VoiceLoop pre-roll: owned by ProcessingTask; other tasks only set preroll_reset_pending_
+     std::vector<int16_t> preroll_;
+     size_t preroll_seen_ = 0;
++    int logged_channel_ = -1;  // VoiceLoop diagnostics: last output channel logged in this conversation
+     std::atomic<bool> preroll_reset_pending_{false};
+ 
+     std::function<void(const std::string&)> wake_word_detected_callback_;

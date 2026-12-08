@@ -1,0 +1,76 @@
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -253,6 +253,7 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
+     // VoiceLoop: one fixed allocation (PSRAM: CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL is 1 KB)
+     preroll_.reserve(kPreRollMaxSamples + afe_iface_->get_fetch_chunksize(afe_data_));
++    prewake_.assign(kPreWakeSamples, 0);  // PSRAM as well (16 KB)
+     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
+              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+@@ -422,6 +423,19 @@ void AfeAudioEngine::ApplyPendingReset() {
+     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+     input_buffer_.clear();
+     afe_iface_->reset_buffer(afe_data_);
++    prewake_fill_ = 0;  // VoiceLoop: audio from before the reset is not "just before the wake word"
++    prewake_head_ = 0;
++}
++
++void AfeAudioEngine::StorePreWake(const int16_t* data, size_t samples) {
++    if (prewake_.empty()) {
++        return;
++    }
++    for (size_t i = 0; i < samples; ++i) {
++        prewake_[prewake_head_] = data[i];
++        prewake_head_ = (prewake_head_ + 1) % prewake_.size();
++    }
++    prewake_fill_ = std::min(prewake_.size(), prewake_fill_ + samples);
+ }
+ 
+ void AfeAudioEngine::ProcessingTask() {
+@@ -477,6 +491,7 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+ #if CONFIG_SEND_WAKE_WORD_DATA
+     wake_word_audio_cache_.Store(result->data, result->data_size / sizeof(int16_t));
+ #endif
++    StorePreWake(result->data, result->data_size / sizeof(int16_t));  // VoiceLoop
+     if (result->wakeup_state != WAKENET_DETECTED) {
+         return;
+     }
+@@ -495,6 +510,19 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+     // VoiceLoop: keep the AFE running (no reset) and hold what is said next until listening starts
+     preroll_.clear();
+     preroll_seen_ = 0;
++    if ((xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled) == 0 && prewake_fill_ > 0) {
++        // VoiceLoop pre-wake: start the pre-roll with the last 0.5 s before the detection (oldest first), so the start
++        // of a one-breath command is kept. Not while a conversation is open: that audio was already sent live.
++        const size_t size = prewake_.size();
++        size_t pos = (prewake_head_ + size - prewake_fill_) % size;
++        for (size_t i = 0; i < prewake_fill_; ++i) {
++            preroll_.push_back(prewake_[pos]);
++            pos = (pos + 1) % size;
++        }
++        ESP_LOGI(TAG, "Pre-wake: %u ms kept from before the detection",
++                 static_cast<unsigned>(prewake_fill_ / 16));
++    }
++    prewake_fill_ = 0;
+     xEventGroupSetBits(event_group_, kPreRoll);
+     xEventGroupClearBits(event_group_, kWakeWordEnabled);
+     // UpdateActiveState marks the AFE controls dirty; the next loop iteration
+diff --git a/main/audio/engines/afe_audio_engine.h b/main/audio/engines/afe_audio_engine.h
+--- a/main/audio/engines/afe_audio_engine.h
++++ b/main/audio/engines/afe_audio_engine.h
+@@ -96,6 +96,13 @@ private:
+     std::vector<int16_t> preroll_;
+     size_t preroll_seen_ = 0;
+     int logged_channel_ = -1;  // VoiceLoop diagnostics: last output channel logged in this conversation
++    // VoiceLoop pre-wake: the newest AFE output while waiting for the wake word (ring, owned by ProcessingTask).
++    // WakeNet fires a few hundred ms after "Jarvis" ends; a command said in one breath has started by then.
++    static constexpr size_t kPreWakeSamples = 16000 / 2;  // 0.5 s
++    std::vector<int16_t> prewake_;
++    size_t prewake_head_ = 0;   // next write position
++    size_t prewake_fill_ = 0;   // valid samples
++    void StorePreWake(const int16_t* data, size_t samples);
+     std::atomic<bool> preroll_reset_pending_{false};
+ 
+     std::function<void(const std::string&)> wake_word_detected_callback_;

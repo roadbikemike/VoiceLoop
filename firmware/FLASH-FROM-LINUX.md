@@ -92,3 +92,15 @@ baseline 1/4; pre-roll + chime 1/6; + no chime 1/5 (words arrived but misheard);
 Flash at 460800 baud: a 921600 attempt failed with a serial error.
 Rollback images on the Linux box: `~/xiaozhi-silent-wake.bin` (before the AEC change), `~/xiaozhi-preroll.bin`,
 `~/xiaozhi-quiet-notify.bin`, `~/xiaozhi-music-buffer.bin`.
+
+## Diagnostics and pre-wake, 2026-12-07 evening (built on Linux)
+- `patches/voiceloop-x-channel-log.patch` (logging only, flashed ~19:55): `Wake channel: N of M` at each wake and
+  `Output channel: N` when listening starts or the channel changes. Measured: channel 2 on all 10 wakes, never switched
+  mid-command, so "wrong BSS channel" is ruled out for that run. `volume` reads 0.0 dB (not filled in this AFE mode).
+- `patches/voiceloop-x2-diagnostics.patch` (logging only): `Notify received in state S, channel open/closed, player
+  busy/free` for every notify, a reason on "Ignoring notify ... busy", and `reset_reason` in the startup report.
+- `patches/voiceloop-y-prewake.patch`: keeps the last 0.5 s of front-end output before the wake word fires and sends it
+  ahead of the pre-roll (not when a conversation is already open: that audio was sent live). Reason: with one-breath
+  commands "turn"/"stop" is already being said when WakeNet fires, and was lost (3 of 8 fresh wakes on 2026-12-07,
+  same hand-over timing as the good ones). Log: `Pre-wake: N ms kept from before the detection`. **Built, not yet
+  flashed or measured.** Watch for the end of "Jarvis" in transcripts. Rollback: `~/xiaozhi-channel-log.bin`.
