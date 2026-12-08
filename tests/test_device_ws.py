@@ -38,6 +38,19 @@ class FakeSTT:
         return t if isinstance(t, tuple) else (t, -0.2)
 
 
+    def transcribe_words(self, audio):
+        """Entries are text, (text, conf) or (text, conf, words); without words, spread the text over the clip."""
+        t = self.texts.pop(0) if self.texts else ""
+        self.heard.append(len(audio) / 16000)
+        text, conf, words = (t + (None,) * (3 - len(t))) if isinstance(t, tuple) else (t, -0.2, None)
+        conf = -0.2 if conf is None else conf
+        if words is None:
+            parts, n = text.split(), max(1, len(text.split()))
+            words = [{"word": (" " if i else "") + w, "start": i * 0.3, "end": i * 0.3 + 0.25}
+                     for i, w in enumerate(parts)]
+        return text, conf, words
+
+
 class FakeTTS:
     def __init__(self, seconds=0.3):
         self.seconds, self.said = seconds, []
@@ -1068,3 +1081,107 @@ def test_a_speaker_that_ignores_the_music_hand_off_is_closed(server, monkeypatch
     got = kinds(run(srv, scenario))
     assert "notify:" in got and got[-1] == "closed", got
     assert any("ignored the music hand-off" in m for m in srv.logs)
+
+
+# ----- the wake contract (firmware/WAKE-CONTRACT.md): the speaker says where it detected the wake word -----
+def W(*a):
+    return [{"word": w, "start": st, "end": en} for w, st, en in a]
+
+
+async def connect_contract(client, srv, detect_ms=500, word_ms=620):
+    ws = await client.ws_connect(device_ws.WS_PATH, headers=headers(srv))
+    await ws.send_str(json.dumps({"type": "hello", "version": 1, "transport": "websocket", "wake_contract": 1,
+                                  "features": {"mcp": True},
+                                  "audio_params": {"format": "opus", "sample_rate": 16000, "channels": 1,
+                                                   "frame_duration": 60}}))
+    await ws.receive(timeout=2)
+    await ws.send_str(json.dumps({"type": "wake", "word": "jarvis", "detect_at_ms": detect_ms, "word_ms": word_ms,
+                                  "uptime_ms": 1000}))
+    return ws
+
+
+def test_segmenter_reports_stream_positions():
+    seg = device_ws.Segmenter(LoudVAD(), 0.4, 20.0)
+    out = []
+    for chunk in (silence(1.0), speech(0.5), silence(0.8), speech(0.3), silence(0.8)):
+        out += seg.feed(chunk, 0.0)
+    assert len(out) == 2
+    n = 16000
+    # LoudVAD calls anything non-silent speech; 0.3 s of pre-roll comes with each clip
+    assert abs(out[0].start_n - (1.0 - 0.3) * n) < 600 and abs(out[0].voice_end_n - 1.5 * n) < 600
+    assert out[1].start_n > out[0].voice_end_n and abs(out[1].voice_end_n - 2.6 * n) < 600
+
+
+def test_wake_word_clip_before_the_detection_is_not_a_question(server):
+    """2026-12-07: after a pause, the tail of "Jarvis" was a clip of its own, read as "Perfect.", and answered while
+    the real command was dropped as talking over it."""
+    srv = server(texts=["Turn on the kitchen lights."], replies=["Done."])
+
+    async def scenario(client):
+        ws = await connect_contract(client, srv, detect_ms=700)
+        await send_audio(ws, np.concatenate([speech(0.4), silence(0.9)]))  # the wake word's tail: ends before 0.7 s
+        await asyncio.sleep(0.3)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))  # the command, after a pause
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert "stt:Turn on the kitchen lights." in kinds(got)
+    assert any("the wake word itself, by its position" in m for m in srv.logs)
+    assert len(srv.stt.heard) == 1 and len(srv.assistant.llm.calls) == 1  # the tail never reached Whisper
+
+
+def test_a_fragment_of_the_wake_word_is_dropped_but_the_first_command_word_is_kept(server):
+    words = W((" vis", 0.0, 0.2), (" turn", 0.25, 0.45), (" off", 0.5, 0.65), (" the", 0.65, 0.75),
+              (" kitchen", 0.75, 1.0), (" lights.", 1.0, 1.3))
+    srv = server(texts=[("vis turn off the kitchen lights.", -0.4, words)], replies=["Done."])
+
+    async def scenario(client):
+        ws = await connect_contract(client, srv, detect_ms=600)
+        await send_audio(ws, np.concatenate([speech(1.3), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert "stt:turn off the kitchen lights." in kinds(got)
+    assert any("dropped ['vis']" in m for m in srv.logs)
+
+
+def test_without_the_contract_the_old_text_path_is_used(server):
+    srv = server(texts=["Jervis, what time is it?"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)  # no wake_contract in hello
+        await ws.send_str(json.dumps({"type": "wake", "word": "jarvis", "detect_at_ms": 5000}))  # ignored
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert any(k.startswith("stt:") for k in kinds(got)) and not any("by position" in m for m in srv.logs)
+
+
+def test_a_wake_message_lets_the_wake_word_interrupt_an_answer_but_tv_speech_still_cannot(server):
+    srv = server(texts=["What's the news?", "I'm gonna fire some freaks.", ("Jarvis stop.", -0.4, None)],
+                 replies=["The news is quiet."], tts_s=4.0)
+
+    async def scenario(client):
+        ws = await connect_contract(client, srv, detect_ms=300)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]))
+        got = await collect(ws, timeout=0.5)
+        await send_audio(ws, np.concatenate([speech(1.0), silence(0.6)]), realtime=True)  # the TV: no wake message
+        await asyncio.sleep(0.3)
+        assert not any(isinstance(m, dict) and m.get("state") == "stop" for m, _ in got)
+        await ws.send_str(json.dumps({"type": "abort", "reason": "wake_word_detected"}))
+        await ws.send_str(json.dumps({"type": "wake", "word": "jarvis", "detect_at_ms": 14000, "uptime_ms": 1}))
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.6)]), realtime=True)
+        return got + await collect(ws, timeout=3)
+    run(srv, scenario)
+    assert any("not addressed to me" in m for m in srv.logs)
+    assert any("wake by position" in m for m in srv.logs)
+
+
+def test_a_wake_word_stamped_too_late_is_still_stripped_by_its_exact_text(server):
+    words = W((" Jarvis,", 0.0, 1.4), (" what", 1.5, 1.7), (" time", 1.7, 1.9), (" is", 1.9, 2.0),
+              (" it?", 2.0, 2.2))  # Whisper put the end of "Jarvis" after the window
+    srv = server(texts=[("Jarvis, what time is it?", -0.4, words)], replies=["Noon."])
+
+    async def scenario(client):
+        ws = await connect_contract(client, srv, detect_ms=500)
+        await send_audio(ws, np.concatenate([speech(2.2), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    assert "stt:what time is it?" in kinds(run(srv, scenario))

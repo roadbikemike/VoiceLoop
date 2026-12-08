@@ -26,6 +26,21 @@ class STT:
         conf = sum(sg.get("avg_logprob", 0.0) * len(sg.get("tokens") or [1]) for sg in segs) / n if n else 0.0
         return r["text"].strip(), conf
 
+    def transcribe_words(self, audio):
+        """(text, confidence, words): as transcribe_scored, plus [{"word", "start", "end"}] in seconds from the start
+        of `audio` (Whisper's word timestamps, good to about 0.1-0.2 s). Slower, so only for the clip that holds the
+        speaker's wake-word detection."""
+        with self.lock:
+            r = self._whisper.transcribe(np.asarray(audio, np.float32), path_or_hf_repo=self.repo, language="en",
+                                         condition_on_previous_text=False, initial_prompt=self.hint,
+                                         word_timestamps=True)
+        segs = r.get("segments") or []
+        n = sum(len(sg.get("tokens") or [1]) for sg in segs)
+        conf = sum(sg.get("avg_logprob", 0.0) * len(sg.get("tokens") or [1]) for sg in segs) / n if n else 0.0
+        words = [{"word": w.get("word", ""), "start": float(w.get("start", 0.0)), "end": float(w.get("end", 0.0))}
+                 for sg in segs for w in (sg.get("words") or [])]
+        return r["text"].strip(), conf, words
+
     def warm(self):
         with self.lock:
             self._whisper.transcribe(np.zeros(RATE, np.float32), path_or_hf_repo=self.repo)

@@ -4,6 +4,17 @@ Drafted 2026-12-07 by the Mac session for Mike and the Linux session to review. 
 Agree it first (both sessions + Mike), then build both sides together, test once, then delete the server heuristics
 listed at the end.
 
+## Status (2026-12-08)
+**Server side built and tested (inert until the speaker sends `wake_contract` in `hello`).** `device_ws.py`: stream
+positions in the segmenter; `wake` and `audio_gap` messages; a clip that ends before `detect_at_ms` + 0.2 s is the wake
+word and never goes to Whisper; the clip that holds the detection is transcribed with word timestamps
+(`STT.transcribe_words`), leading wake-looking words that end inside the window are dropped
+(`listening.strip_wake_by_position`), then the exact-text `strip_wake` runs as a safety net; a `wake` message lets the
+wake word interrupt an answer. Without the contract, today's text path is unchanged. 662 tests pass.
+Measured cost (synthetic clips, Mac): word timestamps +0.26 s median on the one clip per wake (0.29 s -> 0.55 s,
+p90 0.94 s). Whisper's word times are loose (about +-0.2 s), hence the window tolerance and the exact-text fallback.
+**Firmware side: not built.** Waiting for the Linux patch (see "Firmware work" below), then the pre-registered test.
+
 ## Why
 The speaker and the server each guess what the other is doing at a wake. The firmware changed a lot in two days (no
 chime, no "detect" message, pre-roll, a 0.5 s pre-wake buffer in testing). The server still finds where "Jarvis" ends

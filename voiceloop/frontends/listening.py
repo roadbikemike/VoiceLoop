@@ -74,6 +74,7 @@ WAKE_RE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?jarvis\b[\s,.!?;:-]*", re.I
 
 
 WAKE_WORD, WAKE_SIMILAR, WAKE_ALONE = "jarvis", 0.75, 0.6
+WAKE_NEAR = 0.65  # a whole word this close to "jarvis" is the wake word as Whisper heard it ("Travis" 0.67)
 
 
 def _letters(words):
@@ -94,6 +95,36 @@ def strip_wake(text, after_wake=False):
         if len(words) >= n and SequenceMatcher(None, _letters(words[:n]), target).ratio() >= WAKE_SIMILAR:
             return " ".join(words[n:]).lstrip(" ,.!?;:-")
     return out
+
+
+def looks_like_wake(word):
+    """One word that is (a piece of) the wake word as Whisper spells it: "Jervis", "Travis", "vis", "arvis"."""
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return False
+    if len(w) >= 3 and w in WAKE_WORD:
+        return True  # a piece of it: "vis", "arvis", "jar"
+    return SequenceMatcher(None, w, WAKE_WORD).ratio() >= WAKE_NEAR
+
+
+def strip_wake_by_position(words, detect_s, tol_s=0.2):
+    """The command without the wake word, when the speaker said where it detected the wake word. `words`: Whisper's
+    [{"word", "start", "end"}] for a clip, `detect_s`: the detection point on the same clock. The wake word is spoken
+    before the detection, so only leading words that end by detect_s + tol_s are even considered, and each must look
+    like the wake word (or "hey"/"ok" in front of it). A command word spoken just before the detection ("turn") is
+    kept, because it does not look like the wake word. Returns (text, dropped words)."""
+    i, dropped = 0, []
+    while i < len(words) and words[i]["end"] <= detect_s + tol_s:
+        w = words[i]["word"]
+        if looks_like_wake(w):
+            i += 1
+        elif (re.sub(r"[^a-z]", "", w.lower()) in ("hey", "hi", "ok", "okay") and i + 1 < len(words)
+              and words[i + 1]["end"] <= detect_s + tol_s and looks_like_wake(words[i + 1]["word"])):
+            i += 2
+        else:
+            break
+    dropped = [x["word"].strip() for x in words[:i]]
+    return "".join(x["word"] for x in words[i:]).strip().lstrip(" ,.!?;:-"), dropped
 
 
 class VAD:

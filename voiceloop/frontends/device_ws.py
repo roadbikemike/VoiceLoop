@@ -44,7 +44,7 @@ from ..speech.opus import Decoder, Encoder
 from ..skills.radio import parse
 from .device_music import PATH as RADIO_PATH, DeviceMusic
 from .device_status import DeviceStatus, Reports, boot_line
-from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, quiet_but_clear, strip_wake
+from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, quiet_but_clear, strip_wake, strip_wake_by_position
 
 OTA_PATH, WS_PATH = "/xiaozhi/ota/", "/xiaozhi/v1/"
 SOURCE_PREFIX = "device:"
@@ -52,6 +52,7 @@ UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
 LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
+WAKE_TOL_S = 0.2   # wake contract: speech that ends this long after the detection point is still the wake word
 ONE_WORD_S = 0.7   # a single word this short right after the wake word is the wake word itself
 MAX_FOLLOWUPS = 2  # answers to speech without "Jarvis" in a row; then the conversation ends (room chatter)
 
@@ -96,6 +97,8 @@ class Utterance:
     voiced_s: float
     level: float
     last_voice_at: float  # wall clock when the last speech arrived (for latency)
+    start_n: int = 0      # stream position (samples) of audio[0]; the stream starts at the first frame of the connection
+    voice_end_n: int = 0  # stream position where the last speech ended (the clip's trailing silence is after this)
 
 
 class Segmenter:
@@ -109,6 +112,8 @@ class Segmenter:
         self.pre, self.seg = [], None
         self.voiced = self.quiet = 0
         self.energy, self.last_voice_at = 0.0, 0.0
+        self.consumed = 0                  # samples run through the detector so far = the stream position
+        self.start_n = self.voice_end_n = 0
 
     @property
     def in_speech(self):
@@ -119,16 +124,19 @@ class Segmenter:
         self.pending = np.concatenate([self.pending, pcm])
         while len(self.pending) >= VAD.N:
             chunk, self.pending = self.pending[:VAD.N], self.pending[VAD.N:]
+            at, self.consumed = self.consumed, self.consumed + VAD.N  # `at`: stream position of this chunk
             voiced = self.vad(chunk) > 0.5
             if self.seg is None:
                 if not voiced:
                     self.pre = (self.pre + [chunk])[-self.pre_chunks:]
                     continue
+                self.start_n = at - len(self.pre) * VAD.N
                 self.seg, self.pre, self.voiced, self.quiet, self.energy = self.pre + [chunk], [], 0, 0, 0.0
             else:
                 self.seg.append(chunk)
             if voiced:
                 self.voiced, self.quiet, self.last_voice_at = self.voiced + 1, 0, now
+                self.voice_end_n = at + VAD.N
                 self.energy += float(np.mean(chunk ** 2))
             else:
                 self.quiet += VAD.N
@@ -141,7 +149,8 @@ class Segmenter:
 
     def _cut(self):
         u = Utterance(np.concatenate(self.seg), self.voiced * VAD.N / UP_RATE,
-                      (self.energy / self.voiced) ** 0.5 if self.voiced else 0.0, self.last_voice_at)
+                      (self.energy / self.voiced) ** 0.5 if self.voiced else 0.0, self.last_voice_at,
+                      self.start_n, self.voice_end_n)
         self.seg = None
         return u
 
@@ -298,6 +307,7 @@ class DeviceSession:
         self.music = server.music[did]
         self.after_wake = False  # the next words may start with the speaker's own wake-word audio (old firmware)
         self.fresh = True        # the next words are said to me: a connection only opens after "Jarvis"
+        self.contract, self.wake = 0, None  # wake contract version the speaker announced; its pending wake message
         self.spoke = False       # an answer was given on this connection (else a quiet close is a wake with no speech)
         self.followups = 0       # answers in a row to speech that did not start with "Jarvis"
         self.tried_resume = False
@@ -316,6 +326,8 @@ class DeviceSession:
                "heard": getattr(u, "raw", ""), "confidence": round(getattr(u, "conf", 0.0), 3),
                "level": round(u.level, 5), "noise": round(getattr(u, "noise", 0.0), 5),
                "voiced_s": round(u.voiced_s, 2), "length_s": round(len(u.audio) / UP_RATE, 2), **extra}
+        if getattr(u, "guided", False):
+            row["wake_guided"], row["wake_dropped"] = True, u.dropped
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(path, "a") as f:
@@ -361,11 +373,24 @@ class DeviceSession:
         kind = m.get("type")
         if kind == "hello":
             self.hello = True
+            self.contract = int(m.get("wake_contract") or 0)
+            if self.contract:
+                self.log(f"wake contract {self.contract}: the speaker says where it detected the wake word")
             self.srv.assistant.on_wake(self.source)  # the connection is the wake (the firmware sends no "detect" now)
             self.deadline = time.time() + self.srv.s.no_speech_s  # "Jarvis" and then nothing: close after this
             await self.send_json({"type": "hello", "transport": "websocket", "session_id": uuid.uuid4().hex,
                                   "audio_params": {"format": "opus", "sample_rate": DOWN_RATE, "channels": 1,
                                                    "frame_duration": FRAME_MS}})
+        elif kind == "wake" and self.contract:
+            self.wake = {"detect_ms": float(m.get("detect_at_ms") or 0), "word_ms": m.get("word_ms"),
+                         "uptime_ms": m.get("uptime_ms")}
+            self.log(f"wake at {self.wake['detect_ms']:.0f} ms in the stream (word {m.get('word_ms')} ms, "
+                     f"speaker uptime {m.get('uptime_ms')} ms)")
+        elif kind == "audio_gap" and self.contract:  # frames were dropped on the speaker: keep the positions true
+            gap = int(float(m.get("ms") or 0) * UP_RATE / 1000)
+            self.log(f"audio gap: {m.get('ms')} ms at {m.get('at_ms')} ms")
+            for u in self.seg.feed(np.zeros(gap, np.float32), time.time()):
+                asyncio.create_task(self._process(u))
         elif kind == "listen":
             state = m.get("state")
             if state == "detect":
@@ -430,20 +455,45 @@ class DeviceSession:
             talking_over = self.answering()
             if talking_over and u.voiced_s < BARGE_IN_S:
                 return
+            guided = False
+            if self.contract and self.wake:
+                detect_n = int(self.wake["detect_ms"] * UP_RATE / 1000)
+                if u.voice_end_n <= detect_n + int(WAKE_TOL_S * UP_RATE):
+                    # All of this clip is before the detection point: it is the wake word, or noise next to it
+                    # (2026-12-07: its tail was read as "Perfect." and answered). Not sent to Whisper at all.
+                    self.log("(the wake word itself, by its position; waiting for the question)")
+                    self.metric(u, "wake word audio")
+                    self.deadline = time.time() + s.no_speech_s
+                    return
+                guided = True
             t = time.time()
-            raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
+            words = []
+            if guided and hasattr(self.srv.stt, "transcribe_words"):
+                raw, conf, words = await asyncio.to_thread(self.srv.stt.transcribe_words, u.audio)
+            else:
+                raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
             stt_s = time.time() - t
             save_clip(u, raw, conf)
             u.conf, u.raw, u.noise = conf, raw, noise_floor(u.audio)
-            first = self.after_wake
-            text = strip_wake(raw, first)
-            addressed = first or self.fresh or bool(WAKE_RE.match(raw))
+            if guided:
+                detect_s = self.wake["detect_ms"] / 1000 - u.start_n / UP_RATE
+                text, dropped = (strip_wake_by_position(words, detect_s) if words else (raw, []))
+                text = strip_wake(text, False)  # also an exact "Jarvis" Whisper stamped as later than it was
+                self.log(f"(wake by position: detected {detect_s:.2f}s into the clip; dropped {dropped!r}"
+                         f"{'' if words else '; no word times, used the text'})")
+                u.guided, u.dropped = True, dropped
+                self.wake = None  # this clip held the command: the wake is used up
+                first, addressed = False, True
+            else:
+                first = self.after_wake
+                text = strip_wake(raw, first)
+                addressed = first or self.fresh or bool(WAKE_RE.match(raw))
             if first and len(text.split()) == 1 and u.voiced_s < ONE_WORD_S and not (STOP_RE.search(text) or parse(text)):
                 # One short word straight after the speaker woke is its own wake-word audio, however Whisper spelled it
                 # ("service", 2026-12-06): wait for the question instead of answering it.
                 text = ""
             if talking_over and self.answering():
-                if s.barge_in_needs_wake and not WAKE_RE.match(raw):
+                if s.barge_in_needs_wake and not (guided or WAKE_RE.match(raw)):
                     self.log(f"(ignored while answering: {raw!r}; not addressed to me)")
                     self.metric(u, "ignored while answering")
                     return
