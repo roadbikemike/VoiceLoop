@@ -66,6 +66,7 @@ class Settings:
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
     wake_contract: bool = True        # use the speaker's wake message to cut the wake word by position (false = text only)
     wake_reach_back: bool = True  # wake contract: the command clip starts at the wake detection point at the latest (env WAKE_REACH_BACK)
+    keep_decoder: bool = True  # one Opus decoder per speaker across connections (stops the burst at the start of a fresh wake; env KEEP_DECODER)
     close_after_answer: bool = True   # an answer ends the conversation unless it asked you something (a TV in the room kept it open)
     barge_in_needs_wake: bool = True  # while it is answering, only "Jarvis ..." interrupts, not any speech (a TV cut answers off)
     followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
@@ -78,6 +79,10 @@ class Settings:
     quiet_rescue: bool = True         # addressed speech Whisper is sure of is kept even if little of it counted as speech
     quiet_rescue_confidence: float = -0.6  # ...at least this sure (your clean commands: -0.3 to -0.57)
     quiet_rescue_words: int = 3       # ...and at least this many words
+    wake_rescue: bool = True          # right after "Jarvis" (wake contract): a command Whisper reads is kept even when the voice detector counted little or no speech
+    wake_rescue_confidence: float = -0.8  # ...at least this sure (measured 2026-12-08: your quiet corner commands read -0.4 to -0.75)
+    wake_rescue_min_s: float = 0.3    # ...with at least this long above the room after the wake detection
+    wake_rescue_after_s: float = 3.0  # no clip by this long after the wake: read the audio since the detection anyway
     short_min_confidence: float = -1.0
     # storage
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")
@@ -85,7 +90,7 @@ class Settings:
 
 ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice", "KOKORO_SPEED": "kokoro_speed",
-       "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "WAKE_REACH_BACK": "wake_reach_back", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
+       "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "WAKE_REACH_BACK": "wake_reach_back", "KEEP_DECODER": "keep_decoder", "WAKE_RESCUE": "wake_rescue", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
        "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}
 

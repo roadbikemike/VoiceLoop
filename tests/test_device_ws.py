@@ -1263,3 +1263,104 @@ def test_reach_back_keeps_a_soft_first_word_the_detector_missed():
     late.reach_back(int(1.2 * n))
     out = late.feed(np.concatenate([silence(0.3), speech(0.5), silence(0.4), speech(1.2), silence(0.8)]), 0.0)
     assert len(out) == 2 and abs(out[1].start_n - 1.2 * n) < 600 and late.reach_n is None
+
+
+def test_level_is_measured_after_the_wake_word():
+    """2026-12-08: the tail of "Jarvis" (0.05) at the start of the clip was learned as the user's level; the quiet
+    command after it (0.005) was then dropped as "too quiet, probably someone else"."""
+    rng = np.random.default_rng(1)
+    n = 16000
+    room = (rng.standard_normal(2 * n) * 0.001).astype(np.float32)
+    a = room.copy()
+    a[:int(0.1 * n)] += (rng.standard_normal(int(0.1 * n)) * 0.05).astype(np.float32)        # the wake word's tail
+    a[int(0.7 * n):int(1.4 * n)] += (rng.standard_normal(int(0.7 * n)) * 0.005).astype(np.float32)  # the command
+    noise = device_ws.noise_floor(a)
+    whole = device_ws.level_after(a, 0.0, noise)
+    after = device_ws.level_after(a, 0.7 - 0.2 + 0.2, noise)
+    assert whole > 0.01 and 0.003 < after < 0.007
+    assert device_ws.level_after(room, 0.0, device_ws.noise_floor(room)) is None   # nothing above the room
+    assert device_ws.level_after(a, 5.0, noise) is None                            # past the end
+
+
+def test_first_packets_after_a_wake_are_described_in_the_log():
+    import types
+    lines = []
+    d = types.SimpleNamespace(packets_to_log=2, log=lines.append, raw=[], raw_n=0,
+                              srv=types.SimpleNamespace(s=types.SimpleNamespace(save_clips=0, wake_rescue=False)), seg=types.SimpleNamespace(feed=lambda pcm, now: []),
+                              dec=types.SimpleNamespace(decode=lambda p: np.full(960, 0.01, np.float32)))
+    for _ in range(3):
+        device_ws.DeviceSession._audio(d, b"\x48\x01\x02\x03\x04")
+    assert len(lines) == 2 and "5 bytes, starts 48010203" in lines[0] and "[10, 10, 10, 10, 10, 10]" in lines[0]
+    assert d.packets_to_log == 0
+
+
+def test_post_wake_probe_transcribes_what_came_after_the_detection(tmp_path):
+    import types
+    lines, saved = [], []
+    stt = types.SimpleNamespace(transcribe_scored=lambda a: ("turn off the kitchen lights", -0.5))
+    s = types.SimpleNamespace(save_clips=5, speaker_metrics_file=str(tmp_path / "m.jsonl"))
+    d = types.SimpleNamespace(srv=types.SimpleNamespace(s=s, stt=stt), log=lines.append, detect_ms=500.0,
+                              raw=[np.zeros(8000, np.float32), np.full(16000, 0.01, np.float32)],
+                              save_clip=lambda u, row: saved.append((len(u.audio), row["outcome"])))
+    asyncio.run(device_ws.DeviceSession.post_wake_probe(d))
+    assert saved == [(16000, "post-wake no clip")]          # 1.5 s of audio, the first 0.5 s (to the detection) cut off
+    assert "Whisper heard 'turn off the kitchen lights'" in lines[0] and "1.0 s after the detection" in lines[0]
+
+
+def _rescue_settings(**kw):
+    from voiceloop import config
+    s = config.Settings()
+    for k, v in kw.items():
+        setattr(s, k, v)
+    return s
+
+
+def test_wake_rescue_keeps_a_quiet_command_right_after_the_wake_word_only():
+    from voiceloop.frontends.listening import quiet_but_clear
+    s = _rescue_settings()
+    cmd = "Turn off the kitchen lights."
+    # 2026-12-08: read at -0.62 with 0.03 s counted as speech
+    assert quiet_but_clear(cmd, 0.03, -0.62, s, guided=True, acoustic_s=0.45)
+    assert not quiet_but_clear(cmd, 0.03, -0.62, s)                                    # not after a fresh wake: as before
+    assert not quiet_but_clear(cmd, 0.03, -0.62, s, guided=True, acoustic_s=0.1)       # nothing stands above the room
+    assert not quiet_but_clear(cmd, 0.03, -0.9, s, guided=True, acoustic_s=0.45)       # Whisper not sure enough
+    assert not quiet_but_clear("Thank you.", 0.03, -0.5, s, guided=True, acoustic_s=0.45)   # too few words / list
+    assert not quiet_but_clear(cmd, 0.03, -0.62, _rescue_settings(wake_rescue=False), guided=True, acoustic_s=0.45)
+
+
+def test_acoustic_speech_counts_time_above_the_room_after_a_point():
+    rng = np.random.default_rng(2)
+    n = 16000
+    a = (rng.standard_normal(3 * n) * 0.001).astype(np.float32)
+    a[int(1.0 * n):int(1.6 * n)] += (rng.standard_normal(int(0.6 * n)) * 0.005).astype(np.float32)
+    noise = device_ws.noise_floor(a)
+    assert abs(device_ws.acoustic_speech_s(a, 0.0, noise) - 0.6) < 0.12
+    assert device_ws.acoustic_speech_s(a, 1.3, noise) < 0.4          # only the part after the point
+    assert device_ws.acoustic_speech_s(a[:n], 5.0, noise) == 0.0
+
+
+def test_wake_rescue_probe_turns_unclipped_audio_into_the_command():
+    import types
+    seen, lines = [], []
+    rng = np.random.default_rng(3)
+    n = 16000
+    a = (rng.standard_normal(5 * n) * 0.001).astype(np.float32)
+    a[int(1.2 * n):int(2.0 * n)] += (rng.standard_normal(int(0.8 * n)) * 0.006).astype(np.float32)
+    stt = types.SimpleNamespace(transcribe_scored=lambda x: ("Turn off the kitchen lights.", -0.6))
+    s = _rescue_settings(save_clips=0)
+    async def process(u):
+        seen.append(u)
+    d = types.SimpleNamespace(srv=types.SimpleNamespace(s=s, stt=stt, assistant=types.SimpleNamespace(event=lambda *a: None)),
+                              log=lines.append, raw=[a], detect_ms=500.0, wake={"detect_ms": 500.0}, source="device:x",
+                              _process=process)
+
+    async def run():
+        await device_ws.DeviceSession.wake_rescue_probe(d)
+        await asyncio.sleep(0.05)
+    asyncio.run(run())
+    assert len(seen) == 1 and seen[0].start_n == 8000 and seen[0].voiced_s >= 0.3 and "kept" in lines[0]
+    # Whisper unsure: nothing is made of it
+    seen.clear()
+    d.srv.stt = types.SimpleNamespace(transcribe_scored=lambda x: ("Turn off the kitchen lights.", -1.4))
+    asyncio.run(run())
+    assert seen == [] and "not kept" in lines[-1]

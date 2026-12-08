@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import uuid
 from dataclasses import dataclass
 
@@ -182,6 +183,7 @@ class DeviceServer:
         self.sessions = {}  # device id -> DeviceSession while connected
         self.loop = None
         self.music = {}     # device id -> DeviceMusic: kept across connections (the music plays while none is open)
+        self.decoders = {}  # device id -> Opus decoder kept across connections: see DeviceSession.__init__
         for d in self.allowed:
             assistant.add_notifier(SOURCE_PREFIX + d, functools.partial(self.deliver, d))
             self.music[d] = DeviceMusic(d, log=self.log, levels_file=settings.music_levels_file)
@@ -315,13 +317,20 @@ class DeviceSession:
     def __init__(self, server, ws, did):
         self.srv, self.ws, self.id, s = server, ws, did, server.s
         self.source = SOURCE_PREFIX + did
-        self.dec, self.enc = Decoder(UP_RATE), Encoder(DOWN_RATE, FRAME_MS)
+        # The speaker's encoder (CELT) keeps its state between conversations. A decoder that starts new at each
+        # connection mispredicts the first 20-30 ms: a loud burst at the start of every fresh wake but the first after
+        # the speaker boots (2026-12-08, reproduced with libopus). One decoder per speaker stays in step with it.
+        self.dec = (server.decoders.setdefault(did, Decoder(UP_RATE)) if s.keep_decoder else Decoder(UP_RATE))
+        self.enc = Encoder(DOWN_RATE, FRAME_MS)
         self.seg = Segmenter(server.make_vad(), s.silence_ms / 1000, s.max_s)
         self.conv = server.assistant.conversation(self.source)
         self.deadline = time.time() + HELLO_S + s.no_speech_s
         self.process_lock, self.send_lock = asyncio.Lock(), asyncio.Lock()
         self.answer, self.stop_ev, self.cancel = None, asyncio.Event(), threading.Event()
         self.said, self.play_until, self.my_level, self.hello = [], 0.0, None, False
+        self.wake_at, self.probed = None, False  # when the wake message came; whether the no-clip probe has run
+        self.raw, self.raw_n, self.detect_ms = [], 0, None  # save_clips > 0: all audio of this connection, for the probe
+        self.packets_to_log = 0  # after a wake message: describe the first few packets (diagnosing the stream-start burst)
         self.music = server.music[did]
         self.after_wake = False  # the next words may start with the speaker's own wake-word audio (old firmware)
         self.fresh = True        # the next words are said to me: a connection only opens after "Jarvis"
@@ -426,6 +435,9 @@ class DeviceSession:
                                   "audio_params": {"format": "opus", "sample_rate": DOWN_RATE, "channels": 1,
                                                    "frame_duration": FRAME_MS}})
         elif kind == "wake" and self.contract:
+            self.packets_to_log = 4
+            self.detect_ms = float(m.get("detect_at_ms") or 0)
+            self.wake_at, self.probed = time.time(), False
             self.wake = {"detect_ms": float(m.get("detect_at_ms") or 0), "word_ms": m.get("word_ms"),
                          "uptime_ms": m.get("uptime_ms")}
             if self.srv.s.wake_reach_back:
@@ -466,6 +478,15 @@ class DeviceSession:
         except ValueError as e:
             self.log(f"bad audio frame ({e})")
             return
+        if (self.srv.s.save_clips > 0 or self.srv.s.wake_rescue) and self.raw_n < 30 * UP_RATE:
+            self.raw.append(pcm)
+            self.raw_n += len(pcm)
+        if self.packets_to_log > 0:
+            self.packets_to_log -= 1
+            n = 160  # 10 ms
+            prof = [round(float(np.sqrt(np.mean(pcm[i:i + n] ** 2))) * 1000) for i in range(0, len(pcm) - n + 1, n)]
+            self.log(f"(packet: {len(packet)} bytes, starts {bytes(packet[:4]).hex()}, {len(pcm)} samples, "
+                     f"rms per 10 ms x1000 {prof})")
         for u in self.seg.feed(pcm, time.time()):
             asyncio.create_task(self._process(u))
 
@@ -474,9 +495,16 @@ class DeviceSession:
             await asyncio.sleep(0.2)
             if self.seg.in_speech or self.process_lock.locked() or self.answering():
                 continue
+            if (self.contract and self.wake and self.wake_at and not self.probed and self.srv.s.wake_rescue
+                    and time.time() > self.wake_at + self.srv.s.wake_rescue_after_s):
+                self.probed = True  # no clip has held the command yet: read the audio since the detection anyway
+                await self.wake_rescue_probe()
+                continue
             if time.time() > self.deadline:
                 if not self.tried_resume:
                     self.log("conversation over (quiet)")
+                    if not self.spoke and self.srv.s.save_clips > 0 and not self.probed:
+                        await self.post_wake_probe()
                     if not self.spoke:  # woke, then nothing usable was said: counts false wakes
                         self.srv.assistant.event("wake_no_speech", None, "", self.source)
                 else:  # the music hand-off was sent and the speaker never closed (blue light stuck, 2026-12-07)
@@ -484,6 +512,50 @@ class DeviceSession:
                     self.srv.assistant.event("handoff_ignored", None, "", self.source)
                 await self.finish()  # the first time this may hand off to the music and set a new deadline;
                 # keep watching until the connection is really closed
+
+    async def wake_rescue_probe(self):
+        """wake_rescue: the speaker woke, but the voice detector made no clip that held a command. Read what came after
+        the detection; if Whisper is sure enough and it stands above the room, treat it as the command."""
+        s = self.srv.s
+        try:
+            audio = np.concatenate(self.raw) if self.raw else np.zeros(0, np.float32)
+            start = int((self.detect_ms or 0) * UP_RATE / 1000)
+            seg = audio[start:]
+            if len(seg) < UP_RATE // 2:
+                return
+            noise = noise_floor(audio)
+            ac = acoustic_speech_s(seg, WAKE_TOL_S, noise)
+            raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, seg)
+            ok = quiet_but_clear(raw, 0.0, conf, s, True, ac)
+            self.log(f"(no clip after the wake; read the audio since the detection: {raw!r}, confidence {conf:.2f}, "
+                     f"{ac:.2f} s above the room; {'kept' if ok else 'not kept'})")
+            if s.save_clips > 0:
+                self.save_clip(types.SimpleNamespace(audio=seg), {"outcome": "no clip, probed", "confidence": round(conf, 2),
+                                                                  "level": round(float(np.sqrt(np.mean(seg ** 2))), 5)})
+            if ok and self.wake:  # a clip may have taken the wake meanwhile
+                level = level_after(seg, WAKE_TOL_S, noise) or float(np.sqrt(np.mean(seg ** 2)))
+                self.srv.assistant.event("wake_rescue_probe", conf, raw[:120], self.source)
+                u = Utterance(seg, ac, level, time.time(), start, start + len(seg))
+                asyncio.create_task(self._process(u))
+        except Exception as e:  # never let the rescue break the connection
+            self.log(f"(wake rescue probe failed: {e})")
+
+    async def post_wake_probe(self):
+        """Diagnosis (save_clips > 0): a wake ended with no usable command. Is the command in the audio at all? Run
+        Whisper over everything after the wake detection, keep it as a clip and log its loudness profile."""
+        try:
+            audio = np.concatenate(self.raw) if self.raw else np.zeros(0, np.float32)
+            seg = audio[int((self.detect_ms or 0) * UP_RATE / 1000):]
+            if len(seg) < UP_RATE // 2:
+                return
+            raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, seg)
+            prof = [round(float(np.sqrt(np.mean(seg[i:i + 1600] ** 2))) * 1000) for i in range(0, min(len(seg), 80000), 1600)]
+            self.log(f"(post-wake audio, {len(seg) / UP_RATE:.1f} s after the detection, rms per 100 ms x1000 {prof}; "
+                     f"Whisper heard {raw!r}, confidence {conf:.2f})")
+            self.save_clip(types.SimpleNamespace(audio=seg), {"outcome": "post-wake no clip", "confidence": round(conf, 2),
+                                                              "level": round(float(np.sqrt(np.mean(seg ** 2))), 5)})
+        except Exception as e:  # a diagnostic never stops the close
+            self.log(f"(post-wake probe failed: {e})")
 
     async def finish(self):
         """The conversation is over: hand the speaker back to the music (it closes this connection), else close."""
@@ -525,6 +597,10 @@ class DeviceSession:
                 detect_s = self.wake["detect_ms"] / 1000 - u.start_n / UP_RATE
                 text, dropped = (strip_wake_by_position(words, detect_s) if words else (raw, []))
                 text = strip_wake(text, False)  # also an exact "Jarvis" Whisper stamped as later than it was
+                after = level_after(u.audio, detect_s + WAKE_TOL_S, u.noise)
+                if after is not None and after < u.level:  # never louder than measured: only "Jarvis" is taken out
+                    self.log(f"(level {u.level:.4f} -> {after:.4f}: measured after the wake word)")
+                    u.level = after
                 self.log(f"(wake by position: detected {detect_s:.2f}s into the clip; dropped {dropped!r}"
                          f"{'' if words else '; no word times, used the text'})")
                 u.guided, u.dropped = True, dropped
@@ -562,7 +638,8 @@ class DeviceSession:
                     self.deadline = time.time() + s.no_speech_s
                 return
             why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s)
-            if why.startswith("only ") and addressed and quiet_but_clear(text, u.voiced_s, conf, s):
+            ac = acoustic_speech_s(u.audio, detect_s + WAKE_TOL_S, u.noise) if guided else 0.0
+            if why.startswith("only ") and addressed and quiet_but_clear(text, u.voiced_s, conf, s, guided, ac):
                 self.log(f"(kept quiet speech: {raw!r}; {why}, but confidence {conf:.2f})")
                 self.srv.assistant.event("quiet_rescue", conf, f"{raw[:120]} | voiced {u.voiced_s:.2f}s "
                                          f"level {u.level:.4f}", self.source)
@@ -735,6 +812,31 @@ class DeviceSession:
             first = first or time.time()
             self.play_until = max(self.play_until, time.time()) + FRAME_MS / 1000
         return first, True
+
+
+def level_after(audio, start_s, noise, frame=800):
+    """How loud the speech is from `start_s` on: the RMS of the 50 ms frames there that stand clearly above the room.
+    With the wake contract this leaves out "Jarvis" itself, which is spoken louder than the command and was
+    taught to the gate as the user's level (2026-12-08: 0.015 learned, the next clean command at 0.005 was
+    dropped as "too quiet, probably someone else"). None when nothing there stands above the room."""
+    a = np.asarray(audio, np.float32)[max(0, int(start_s * UP_RATE)):]
+    n = len(a) // frame
+    if n < 1:
+        return None
+    rms = np.sqrt(np.mean(a[:n * frame].reshape(n, frame) ** 2, axis=1))
+    loud = rms[rms > 1.5 * max(noise, 1e-4)]
+    return float(np.sqrt(np.mean(loud ** 2))) if len(loud) else None
+
+
+def acoustic_speech_s(audio, start_s, noise, frame=800):
+    """Seconds from `start_s` on that stand clearly above the room (50 ms frames over twice the noise floor): what the
+    clip holds when the voice detector, which wants louder speech, counts almost none of a quiet command."""
+    a = np.asarray(audio, np.float32)[max(0, int(start_s * UP_RATE)):]
+    n = len(a) // frame
+    if n < 1:
+        return 0.0
+    rms = np.sqrt(np.mean(a[:n * frame].reshape(n, frame) ** 2, axis=1))
+    return float((rms > 2 * max(noise, 1e-4)).sum()) * frame / UP_RATE
 
 
 def noise_floor(audio, frame=800):

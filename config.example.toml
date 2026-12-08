@@ -58,6 +58,7 @@
 # followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
 # wake_contract = true          # cut the wake word by the speaker's wake message; false = old text-only path (for A/B tests)
 # wake_reach_back = true         # the command clip starts at the wake detection point at the latest (keeps a soft first word)
+# keep_decoder = true            # one Opus decoder per speaker kept across connections (no burst at the start of a fresh wake)
 # close_after_answer = true    # an answer ends the conversation unless it asked you something (TV in the room)
 # barge_in_needs_wake = true   # while answering, only "Jarvis ..." interrupts, not any speech
 # followup_level = 0.5    # a follow-up must be at least this loud vs the voice that woke it
@@ -69,6 +70,10 @@
 # quiet_rescue = true            # keep quiet speech (little counted as speech) when addressed and Whisper is sure
 # quiet_rescue_confidence = -0.6
 # quiet_rescue_words = 3
+# wake_rescue = true             # right after "Jarvis" (wake contract): a command Whisper reads is kept even when the voice detector counted little or no speech
+# wake_rescue_confidence = -0.8
+# wake_rescue_min_s = 0.3
+# wake_rescue_after_s = 3.0
 # short_min_confidence = -1.0
 
 # --- storage ---

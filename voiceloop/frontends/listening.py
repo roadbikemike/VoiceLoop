@@ -57,15 +57,21 @@ def not_for_me(text, voiced_s, level, conf, my_level, s, strict=False):
     return ""
 
 
-def quiet_but_clear(text, voiced_s, conf, s):
+def quiet_but_clear(text, voiced_s, conf, s, guided=False, acoustic_s=0.0):
     """Speech the voice detector undercounts (quiet, from across the room) but Whisper is sure of: kept when the
     clip was addressed to me. 2026-12-07: "Turn off the kitchen lights." at confidence -0.36 had only 0.13 s counted
-    as speech and was dropped as noise; of 95 clips dropped that day, it was the only one this would have kept."""
-    if not s.quiet_rescue:
+    as speech and was dropped as noise; of 95 clips dropped that day, it was the only one this would have kept.
+    guided (right after the speaker's wake message, wake_rescue): the person has just said "Jarvis", so a little
+    less sure is enough and the time above the room after the detection stands in for the detector's count
+    (2026-12-08: commands read -0.4 to -0.75 with 0.03-0.1 s counted)."""
+    rescue = guided and s.wake_rescue
+    if not (s.quiet_rescue or rescue):
         return False
     norm = re.sub(r"[^a-z ]", "", text.lower()).strip()
     words = norm.split()
-    return (conf >= s.quiet_rescue_confidence and len(words) >= s.quiet_rescue_words and voiced_s >= s.short_min_s
+    need_conf = min(s.quiet_rescue_confidence, s.wake_rescue_confidence) if rescue else s.quiet_rescue_confidence
+    counted = voiced_s >= s.short_min_s or (rescue and acoustic_s >= s.wake_rescue_min_s)
+    return (conf >= need_conf and len(words) >= s.quiet_rescue_words and counted
             and norm not in HALLUCINATIONS and not repeats(words))
 
 
