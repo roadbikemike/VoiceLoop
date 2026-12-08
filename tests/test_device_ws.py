@@ -1198,3 +1198,68 @@ def test_the_wake_contract_can_be_turned_off_for_a_comparison(server):
     got = run(srv, scenario)
     assert any(k.startswith("stt:") for k in kinds(got))
     assert not any("by position" in m or "wake contract" in m for m in srv.logs)  # the old text path ran
+
+
+def test_save_clip_keeps_only_the_last_n(tmp_path):
+    import types
+    import numpy as np
+    from voiceloop.frontends.device_ws import DeviceSession as Device
+    s = types.SimpleNamespace(save_clips=2, speaker_metrics_file=str(tmp_path / "m.jsonl"))
+    d = types.SimpleNamespace(srv=types.SimpleNamespace(s=s), log=lambda *_: None)
+    u = types.SimpleNamespace(audio=np.zeros(1600, np.float32))
+    import time
+    for i in range(4):
+        Device.save_clip(d, u, {"outcome": "not sure", "confidence": -2.1, "level": 0.005})
+        time.sleep(1.1)
+    assert len(list((tmp_path / "clips").glob("*.wav"))) == 2
+    s.save_clips = 0
+    Device.save_clip(d, u, {"outcome": "x", "confidence": 0, "level": 0})
+    assert len(list((tmp_path / "clips").glob("*.wav"))) == 2
+
+
+class LateVAD:
+    """Hears speech only from `after` samples on: a detector that is late on a soft first word."""
+    def __init__(self, after):
+        self.after, self.n = after, 0
+
+    def __call__(self, chunk):
+        self.n += len(chunk)
+        return 1.0 if self.n > self.after and float(np.abs(chunk).max()) > 0 else 0.0
+
+
+class WindowVAD:
+    def __init__(self, windows):
+        self.windows, self.n = [(int(a * 16000), int(b * 16000)) for a, b in windows], 0
+
+    def __call__(self, chunk):
+        self.n += len(chunk)
+        return 1.0 if any(a < self.n <= b for a, b in self.windows) else 0.0
+
+
+def test_reach_back_keeps_a_soft_first_word_the_detector_missed():
+    """2026-12-08: "Turn" came right after the wake detection but the detector only fired ~0.5 s later, past the
+    0.3 s pre-roll: "on the kitchen lights" was heard. The wake position pulls the clip start back to it."""
+    n = 16000
+
+    def run(reach):
+        seg = Segmenter(LateVAD(int(1.5 * n)), silence_s=0.4)
+        if reach:
+            seg.reach_back(int(1.0 * n))
+        out = []
+        for chunk in (silence(1.0), speech(1.2), silence(0.8)):  # speech from 1.0 s; the detector hears it from 1.5 s
+            out += seg.feed(chunk, 0.0)
+        return out
+    plain, reached = run(False), run(True)
+    assert len(plain) == len(reached) == 1
+    assert abs(plain[0].start_n - 1.2 * n) < 600          # pre-roll alone loses 0.2 s of the word
+    assert abs(reached[0].start_n - 1.0 * n) < 600        # reaching back to the detection keeps it
+    assert len(reached[0].audio) > len(plain[0].audio)
+    # a clip that begins before the detection is the wake word itself and keeps the position for the command clip
+    seg = Segmenter(LateVAD(0), silence_s=0.4)
+    seg.reach_back(int(1.2 * n))
+    out = seg.feed(np.concatenate([silence(0.3), speech(0.5), silence(0.6)]), 0.0)   # the wake word, 0.3-0.8 s
+    assert len(out) == 1 and seg.reach_n == int(1.2 * n)
+    late = Segmenter(WindowVAD([(0.3, 0.8), (1.7, 2.4)]), silence_s=0.4)  # hears the wake word, then the command late
+    late.reach_back(int(1.2 * n))
+    out = late.feed(np.concatenate([silence(0.3), speech(0.5), silence(0.4), speech(1.2), silence(0.8)]), 0.0)
+    assert len(out) == 2 and abs(out[1].start_n - 1.2 * n) < 600 and late.reach_n is None

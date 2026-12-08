@@ -31,6 +31,7 @@
 # device_port = 8765    # the speakers connect here (config request and WebSocket)
 # device_host = "0.0.0.0"    # listen on every network; firewall it to the speakers' network
 # device_ids = []    # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
+# save_clips = 0    # >0: keep the last N utterance recordings in data/clips for diagnosing bad pickup (local only; delete after)
 # speaker_metrics_file = "data/speaker_metrics.jsonl"    # per utterance: level, noise, confidence, what was heard, outcome (no audio); "" = off
 # keep_warm_min = 5    # room-speaker server: refresh Whisper, the voice and the model every N minutes while idle; 0 = off
 # device_reports_file = "data/device_reports.json"    # each speaker's last start-up report (firmware, Wi-Fi), for "speaker status"; "" = off
@@ -56,6 +57,7 @@
 # max_s = 20.0    # longest question
 # followup_s = 8.0    # follow-up window without the wake word (0 = always say hey jarvis)
 # wake_contract = true          # cut the wake word by the speaker's wake message; false = old text-only path (for A/B tests)
+# wake_reach_back = true         # the command clip starts at the wake detection point at the latest (keeps a soft first word)
 # close_after_answer = true    # an answer ends the conversation unless it asked you something (TV in the room)
 # barge_in_needs_wake = true   # while answering, only "Jarvis ..." interrupts, not any speech
 # followup_level = 0.5    # a follow-up must be at least this loud vs the voice that woke it

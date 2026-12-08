@@ -37,6 +37,7 @@ class Settings:
     device_port: int = 8765           # the speakers connect here (config request and WebSocket)
     device_host: str = "0.0.0.0"      # listen on every network; firewall it to the speakers' network
     device_ids: list = field(default_factory=list)  # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
+    save_clips: int = 0  # keep the last N utterance recordings in data/clips (local only, for diagnosing bad pickup); 0 = off
     speaker_metrics_file: str = os.path.join(HERE, "data", "speaker_metrics.jsonl")  # per utterance: level, noise, confidence, outcome (no audio); "" = off
     keep_warm_min: float = 5          # room-speaker server: refresh Whisper, the voice and the model every N minutes so the
                                       # Mac doesn't swap them out while idle (8 s + 20 s first answer, 2026-12-07); 0 = off
@@ -64,6 +65,7 @@ class Settings:
     max_s: float = 20.0               # longest question
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
     wake_contract: bool = True        # use the speaker's wake message to cut the wake word by position (false = text only)
+    wake_reach_back: bool = True  # wake contract: the command clip starts at the wake detection point at the latest (env WAKE_REACH_BACK)
     close_after_answer: bool = True   # an answer ends the conversation unless it asked you something (a TV in the room kept it open)
     barge_in_needs_wake: bool = True  # while it is answering, only "Jarvis ..." interrupts, not any speech (a TV cut answers off)
     followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
@@ -83,7 +85,7 @@ class Settings:
 
 ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice", "KOKORO_SPEED": "kokoro_speed",
-       "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
+       "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "WAKE_REACH_BACK": "wake_reach_back", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
        "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}
 

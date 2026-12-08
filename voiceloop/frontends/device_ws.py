@@ -52,6 +52,7 @@ UP_RATE, DOWN_RATE, FRAME_MS = 16000, 24000, 60
 LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hiccups, short enough that "stop" is quick
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
+REACH_CHUNKS = int(1.5 * 16000) // 512  # how far back a wake detection may pull the start of the command clip
 WAKE_TOL_S = 0.2   # wake contract: speech that ends this long after the detection point is still the wake word
 ONE_WORD_S = 0.7   # a single word this short right after the wake word is the wake word itself
 MAX_FOLLOWUPS = 2  # answers to speech without "Jarvis" in a row; then the conversation ends (room chatter)
@@ -114,6 +115,14 @@ class Segmenter:
         self.energy, self.last_voice_at = 0.0, 0.0
         self.consumed = 0                  # samples run through the detector so far = the stream position
         self.start_n = self.voice_end_n = 0
+        self.hist = []                     # (stream position, chunk) of the last ~1.5 s, for reach_back
+        self.reach_n = None                # wake contract: the next utterance starts no later than this position
+
+    def reach_back(self, n):
+        """The speaker said the wake word was detected at stream position n: the command follows it, so the next
+        utterance must include everything from n on, even if the detector fires late on a soft first word
+        (2026-12-08: "Turn" lost, "on the kitchen lights" heard)."""
+        self.reach_n = n
 
     @property
     def in_speech(self):
@@ -126,12 +135,21 @@ class Segmenter:
             chunk, self.pending = self.pending[:VAD.N], self.pending[VAD.N:]
             at, self.consumed = self.consumed, self.consumed + VAD.N  # `at`: stream position of this chunk
             voiced = self.vad(chunk) > 0.5
+            self.hist = (self.hist + [(at, chunk)])[-REACH_CHUNKS:]
             if self.seg is None:
                 if not voiced:
                     self.pre = (self.pre + [chunk])[-self.pre_chunks:]
                     continue
                 self.start_n = at - len(self.pre) * VAD.N
-                self.seg, self.pre, self.voiced, self.quiet, self.energy = self.pre + [chunk], [], 0, 0, 0.0
+                lead = self.pre
+                if self.reach_n is not None and self.reach_n >= self.start_n:
+                    pass  # this clip began before the detection: it is the wake word itself; the command is next
+                elif self.reach_n is not None:
+                    back = [(p, c) for p, c in self.hist if p + VAD.N > self.reach_n and p < at]
+                    if back and back[0][0] < self.start_n:
+                        self.start_n, lead = back[0][0], [c for _, c in back]
+                    self.reach_n = None
+                self.seg, self.pre, self.voiced, self.quiet, self.energy = lead + [chunk], [], 0, 0, 0.0
             else:
                 self.seg.append(chunk)
             if voiced:
@@ -328,12 +346,38 @@ class DeviceSession:
                "voiced_s": round(u.voiced_s, 2), "length_s": round(len(u.audio) / UP_RATE, 2), **extra}
         if getattr(u, "guided", False):
             row["wake_guided"], row["wake_dropped"] = True, u.dropped
+        self.save_clip(u, row)
         try:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             with open(path, "a") as f:
                 f.write(json.dumps(row) + "\n")
         except OSError as e:
             self.log(f"(metrics not written: {e})")
+
+    def save_clip(self, u, row):
+        """With save_clips = N: keep the last N utterance recordings (wav) in data/clips, named by time, outcome and
+        confidence. Local diagnosis only; off by default."""
+        n = self.srv.s.save_clips
+        audio = getattr(u, "audio", None)
+        if n <= 0 or audio is None:
+            return
+        try:
+            import wave
+            d = os.path.join(os.path.dirname(self.srv.s.speaker_metrics_file) or ".", "clips")
+            os.makedirs(d, exist_ok=True)
+            tag = re.sub(r"[^a-z0-9]+", "-", str(row["outcome"]).lower()).strip("-")
+            name = f"{time.strftime('%m%d-%H%M%S')}_{tag}_c{row['confidence']}_l{row['level']}.wav"
+            pcm = (np.clip(np.asarray(audio, np.float32), -1, 1) * 32767).astype("<i2")
+            with wave.open(os.path.join(d, name), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(UP_RATE)
+                w.writeframes(pcm.tobytes())
+            old = sorted(f for f in os.listdir(d) if f.endswith(".wav"))
+            for f in old[:-n]:
+                os.remove(os.path.join(d, f))
+        except Exception as e:  # never let a diagnostic stop a turn
+            self.log(f"(clip not saved: {e})")
 
     async def send_json(self, msg):
         if not self.ws.closed:
@@ -384,6 +428,8 @@ class DeviceSession:
         elif kind == "wake" and self.contract:
             self.wake = {"detect_ms": float(m.get("detect_at_ms") or 0), "word_ms": m.get("word_ms"),
                          "uptime_ms": m.get("uptime_ms")}
+            if self.srv.s.wake_reach_back:
+                self.seg.reach_back(int(self.wake["detect_ms"] * UP_RATE / 1000))
             self.log(f"wake at {self.wake['detect_ms']:.0f} ms in the stream (word {m.get('word_ms')} ms, "
                      f"speaker uptime {m.get('uptime_ms')} ms)")
         elif kind == "audio_gap" and self.contract:  # frames were dropped on the speaker: keep the positions true

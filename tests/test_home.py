@@ -376,3 +376,11 @@ def test_volume_claims_are_left_to_the_radio(make):  # trap 2026-11-30: a true "
     turn = Turn(a, a.conversation("chat"), "up", False, None, None)
     assert a.skills[0].check(turn, "I've turned up the volume on Heart 80s.") is None
     assert a.skills[0].check(turn, "I've turned on the kitchen lights.") is not None
+
+
+def test_prompt_asks_to_repeat_instead_of_refusing_a_switch_it_didnt_hear(make):
+    a, ha = make()
+    p = a.skills["home"].prompt() if hasattr(a, "skills") and isinstance(a.skills, dict) else None
+    if p is None:
+        p = next(s for s in a.skills if s.name == "home").prompt()
+    assert "didn't catch" in p and "turn off the kitchen lights" in p.lower() and "Never say you switched" in p

@@ -188,8 +188,11 @@ class Home(Skill):
         return ("Smart home: when the user asks about the home you are given the live state of its devices; answer "
                 "from it (it is current, prefer it over the internet for temperatures and humidity). Switching is done "
                 f"by a separate command, never by you, and only on or off (no dimming or brightness) for: {can}. "
-                "Never say you switched something; if "
-                "asked to switch anything else, say you can only read it.")
+                "Never say you switched something. If asked to switch anything not in that list, say you can only "
+                "read it. But a request that sounds like switching one of those devices and that the command did not "
+                "act on (words missing, misheard, or \"them\" with no device) was not heard properly, not refused: "
+                "never say you can't control it; say you didn't catch that and ask for the full command, like "
+                f"\"turn off the {(self.ctx.settings.ha_writable or ['kitchen lights'])[0]}\". Don't ask yes or no.")
 
     # ----- switching -----
     def commands(self, turn):
