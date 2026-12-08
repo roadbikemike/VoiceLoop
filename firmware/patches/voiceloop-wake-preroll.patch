@@ -1,0 +1,244 @@
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -94,6 +94,7 @@ void AudioService::Initialize(AudioCodec* codec) {
+         }
+     });
+     audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
++        xEventGroupSetBits(event_group_, AS_EVENT_PREROLL_RUNNING);  // VoiceLoop: keep the mic feeding
+         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+         if (callbacks_.on_wake_word_detected) {
+             callbacks_.on_wake_word_detected(wake_word);
+@@ -242,7 +243,8 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
+ void AudioService::AudioInputTask() {
+     constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
+                                                   AS_EVENT_WAKE_WORD_RUNNING |
+-                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING;
++                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING |
++                                                  AS_EVENT_PREROLL_RUNNING;
+ 
+     while (true) {
+         EventBits_t bits = xEventGroupWaitBits(
+@@ -307,7 +309,7 @@ void AudioService::AudioInputTask() {
+         }
+ 
+         /* Feed the selected audio engine */
+-        if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
++        if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING | AS_EVENT_PREROLL_RUNNING)) {
+             int samples = 160;  // 10ms
+             std::vector<int16_t> data;
+             if (ReadAudioData(data, 16000, samples)) {
+@@ -688,6 +690,9 @@ void AudioService::EnableWakeWordDetection(bool enable) {
+         }
+         audio_engine_->EnableWakeWordDetection(true);
+         xEventGroupSetBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
++        if ((xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING) == 0) {
++            xEventGroupClearBits(event_group_, AS_EVENT_PREROLL_RUNNING);  // VoiceLoop: idle again, no pre-roll
++        }
+     } else {
+         if (audio_engine_initialized_) {
+             audio_engine_->EnableWakeWordDetection(false);
+@@ -718,8 +723,11 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+             return;
+         }
+         ResetDecoder();
+-        audio_input_need_warmup_ = true;
+-        {
++        // VoiceLoop: after a wake word the input never stopped (pre-roll), so no warm-up pause and no resampler reset:
++        // both would cut the start of what was said.
++        const bool preroll = xEventGroupGetBits(event_group_) & AS_EVENT_PREROLL_RUNNING;
++        if (!preroll) {
++            audio_input_need_warmup_ = true;
+             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
+             if (input_resampler_ != nullptr) {
+                 esp_ae_rate_cvt_reset(input_resampler_);
+@@ -727,7 +735,9 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+         }
+         audio_engine_->EnableVoiceProcessing(true);
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++        xEventGroupClearBits(event_group_, AS_EVENT_PREROLL_RUNNING);
+     } else {
++        xEventGroupClearBits(event_group_, AS_EVENT_PREROLL_RUNNING);
+         if (audio_engine_initialized_) {
+             audio_engine_->EnableVoiceProcessing(false);
+         }
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -54,6 +54,8 @@
+ #define AS_EVENT_WAKE_WORD_RUNNING (1 << 1)
+ #define AS_EVENT_AUDIO_PROCESSOR_RUNNING (1 << 2)
+ #define AS_EVENT_AUDIO_INPUT_STOP_REQUEST (1 << 4)
++// VoiceLoop: between a wake word and listening, keep feeding the engine (it holds the audio as pre-roll)
++#define AS_EVENT_PREROLL_RUNNING (1 << 5)
+ 
+ #define AS_OPUS_GET_FRAME_DRU_ENUM(duration_ms)                  \
+     ((duration_ms) == 5     ? ESP_OPUS_ENC_FRAME_DURATION_5_MS   \
+diff --git a/main/audio/engines/afe_audio_engine.cc b/main/audio/engines/afe_audio_engine.cc
+--- a/main/audio/engines/afe_audio_engine.cc
++++ b/main/audio/engines/afe_audio_engine.cc
+@@ -1,5 +1,6 @@
+ #include "afe_audio_engine.h"
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cstring>
+ #include <string_view>
+@@ -250,6 +251,8 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
+                                : (wake_detector_ == WakeDetector::kMultiNet ? "MultiNet" : "none");
+     ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
++    // VoiceLoop: one fixed allocation (PSRAM: CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL is 1 KB)
++    preroll_.reserve(kPreRollMaxSamples + afe_iface_->get_fetch_chunksize(afe_data_));
+     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
+              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+              heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+@@ -289,6 +292,11 @@ void AfeAudioEngine::EnableWakeWordDetection(bool enable) {
+         if (wake_detector_ == WakeDetector::kMultiNet) {
+             custom_wake_word_->Start();
+         }
++        if ((xEventGroupGetBits(event_group_) & kVoiceProcessingEnabled) == 0) {
++            // VoiceLoop: back to waiting for a wake word without listening (idle): drop any pre-roll
++            xEventGroupClearBits(event_group_, kPreRoll);
++            preroll_reset_pending_ = true;
++        }
+         xEventGroupSetBits(event_group_, kWakeWordEnabled);
+     } else {
+         xEventGroupClearBits(event_group_, kWakeWordEnabled);
+@@ -352,7 +360,7 @@ void AfeAudioEngine::OnVadStateChange(std::function<void(bool speaking)> callbac
+ void AfeAudioEngine::UpdateActiveState() {
+     EventBits_t bits = xEventGroupGetBits(event_group_);
+     const bool afe_active =
+-        afe_data_ != nullptr && ((bits & kWakeWordEnabled) ||
++        afe_data_ != nullptr && ((bits & kWakeWordEnabled) || (bits & kPreRoll) ||
+                                  (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
+     if (afe_active) {
+         xEventGroupSetBits(event_group_, kAfeActive);
+@@ -394,7 +402,8 @@ void AfeAudioEngine::ApplyAfeControls() {
+         }
+     }
+     if (codec_->input_reference()) {
+-        const bool enable_aec = (bits & kWakeWordEnabled) ||
++        // VoiceLoop: kPreRoll keeps AEC on from the wake word into listening (no off/on, no re-adaptation)
++        const bool enable_aec = (bits & kWakeWordEnabled) || (bits & kPreRoll) ||
+                                 (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+         if (enable_aec) {
+             afe_iface_->enable_aec(afe_data_);
+@@ -444,11 +453,17 @@ void AfeAudioEngine::ProcessingTask() {
+         }
+ 
+         EventBits_t bits = xEventGroupGetBits(event_group_);
++        if (preroll_reset_pending_.exchange(false)) {
++            preroll_.clear();
++            preroll_seen_ = 0;
++        }
+         if (bits & kWakeWordEnabled) {
+             HandleWakeWordResult(result);
+         }
+         if (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)) {
+             HandleVoiceResult(result);
++        } else if (bits & kPreRoll) {
++            StorePreRoll(result);
+         }
+     }
+ }
+@@ -473,6 +488,10 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+     }
+ 
+     last_detected_wake_word_ = wake_words_[model_index];
++    // VoiceLoop: keep the AFE running (no reset) and hold what is said next until listening starts
++    preroll_.clear();
++    preroll_seen_ = 0;
++    xEventGroupSetBits(event_group_, kPreRoll);
+     xEventGroupClearBits(event_group_, kWakeWordEnabled);
+     // UpdateActiveState marks the AFE controls dirty; the next loop iteration
+     // of ProcessingTask disables WakeNet via ApplyAfeControls.
+@@ -482,10 +501,42 @@ void AfeAudioEngine::HandleWakeWordResult(const afe_fetch_result_t* result) {
+     }
+ }
+ 
++void AfeAudioEngine::StorePreRoll(const afe_fetch_result_t* result) {
++    // VoiceLoop: between the wake word and listening. Keep the newest kPreRollMaxSamples.
++    size_t samples = result->data_size / sizeof(int16_t);
++    preroll_seen_ += samples;
++    if (preroll_seen_ > kPreRollGiveUpSamples) {
++        // Listening never started (and nothing returned to idle): stop holding the AFE active.
++        ESP_LOGW(TAG, "Pre-roll: no listening after %u s, dropped",
++                 static_cast<unsigned>(kPreRollGiveUpSamples / 16000));
++        preroll_.clear();
++        preroll_seen_ = 0;
++        xEventGroupClearBits(event_group_, kPreRoll);
++        UpdateActiveState();
++        return;
++    }
++    if (preroll_.size() + samples > kPreRollMaxSamples) {
++        size_t drop = std::min(preroll_.size(), preroll_.size() + samples - kPreRollMaxSamples);
++        preroll_.erase(preroll_.begin(), preroll_.begin() + drop);
++    }
++    preroll_.insert(preroll_.end(), result->data, result->data + samples);
++}
++
+ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+     if (output_reset_pending_.exchange(false)) {
+         output_buffer_.clear();
+     }
++    if (xEventGroupGetBits(event_group_) & kPreRoll) {
++        // VoiceLoop: listening started; send what was said since the wake word first
++        xEventGroupClearBits(event_group_, kPreRoll);
++        if (!preroll_.empty()) {
++            ESP_LOGI(TAG, "Pre-roll: %u ms sent ahead of live audio",
++                     static_cast<unsigned>(preroll_.size() / 16));
++            output_buffer_.insert(output_buffer_.begin(), preroll_.begin(), preroll_.end());
++            preroll_.clear();
++        }
++        preroll_seen_ = 0;
++    }
+     if (vad_state_change_callback_) {
+         if (result->vad_state == VAD_SPEECH && !is_speaking_) {
+             is_speaking_ = true;
+@@ -501,7 +552,11 @@ void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+ 
+     size_t samples = result->data_size / sizeof(int16_t);
+     output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);
+-    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
++    // VoiceLoop: one frame per fetch at most while a pre-roll backlog drains. The encode queue holds two frames and
++    // drops the oldest, so a burst would lose audio. A fetch (512 samples) is shorter than a frame (960), so live audio
++    // alone never needs more than one; with a backlog the extra drains at about 0.47 frame per fetch.
++    int frames_left = samples < static_cast<size_t>(frame_samples_) ? 1 : 1 << 30;
++    while (frames_left-- > 0 && output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
+         if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {
+             output_callback_(std::move(output_buffer_));
+             output_buffer_.clear();
+diff --git a/main/audio/engines/afe_audio_engine.h b/main/audio/engines/afe_audio_engine.h
+--- a/main/audio/engines/afe_audio_engine.h
++++ b/main/audio/engines/afe_audio_engine.h
+@@ -57,6 +57,10 @@ private:
+     static constexpr EventBits_t kWakeWordEnabled = 1 << 0;
+     static constexpr EventBits_t kVoiceProcessingEnabled = 1 << 1;
+     static constexpr EventBits_t kAfeActive = 1 << 2;
++    // VoiceLoop: after a wake word, keep the AFE running and hold its output until listening starts
++    static constexpr EventBits_t kPreRoll = 1 << 3;
++    static constexpr size_t kPreRollMaxSamples = 16000 * 3;    // newest 3 s are kept
++    static constexpr size_t kPreRollGiveUpSamples = 16000 * 10; // no listening after 10 s: stop
+     static constexpr size_t kProcessingTaskStackSize = 4096;
+ 
+     AudioCodec* codec_ = nullptr;
+@@ -88,6 +92,10 @@ private:
+     std::vector<int16_t> input_buffer_;
+     std::vector<int16_t> output_buffer_;
+     std::mutex input_buffer_mutex_;
++    // VoiceLoop pre-roll: owned by ProcessingTask; other tasks only set preroll_reset_pending_
++    std::vector<int16_t> preroll_;
++    size_t preroll_seen_ = 0;
++    std::atomic<bool> preroll_reset_pending_{false};
+ 
+     std::function<void(const std::string&)> wake_word_detected_callback_;
+     std::function<void(std::vector<int16_t>&&)> output_callback_;
+@@ -109,6 +117,7 @@ private:
+     void OutputRawAudio(const std::vector<int16_t>& data);
+     void HandleWakeWordResult(const afe_fetch_result_t* result);
+     void HandleVoiceResult(const afe_fetch_result_t* result);
++    void StorePreRoll(const afe_fetch_result_t* result);
+ };
+ 
+ #endif

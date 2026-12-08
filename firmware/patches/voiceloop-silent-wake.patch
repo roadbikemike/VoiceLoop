@@ -1,0 +1,22 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -972,7 +972,8 @@ void Application::HandleWakeWordDetectedEvent() {
+         if (state == kDeviceStateListening) {
+             protocol_->SendStartListening(GetDefaultListeningMode());
+             audio_service_.ResetDecoder();
+-            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
++            // VoiceLoop: no chime after the wake word (the blue LED shows listening); echo suppression gated speech
++            // said over it.
+             // Re-enable wake word detection as it was stopped by the detection itself
+             audio_service_.EnableWakeWordDetection(true);
+         } else {
+@@ -1208,7 +1209,7 @@ void Application::StartListeningAudio() {
+     // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
+     if (play_popup_on_listening_) {
+         play_popup_on_listening_ = false;
+-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
++        // VoiceLoop: no chime after the wake word; the blue LED shows listening.
+     }
+ }
+ 

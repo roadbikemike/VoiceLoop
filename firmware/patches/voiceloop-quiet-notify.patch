@@ -1,0 +1,12 @@
+diff --git a/main/application.cc b/main/application.cc
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -1261,7 +1261,7 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
+     if (playback_id == 0) {
+         playback_id = ++notification_playback_id_;
+     }
+-    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
++    // VoiceLoop: no popup before a notify stream; the music follows a spoken answer, so the chime is noise.
+ 
+     bool started = notify_player_.Start(
+         std::move(audio_url), std::move(subtitles), playback_id,

@@ -73,3 +73,22 @@ New patch `patches/voiceloop-notify-in-conversation.patch`: the speaker accepts 
 2. Flash only the app, which keeps the Wi-Fi: `esptool --chip esp32s3 -p /dev/ttyUSB0 -b 460800 write-flash 0x20000 build/xiaozhi.bin`
 3. On the Mac, restart the server. Test (pass/fail in NEXT-MUSIC-PLAN.md): say "Jarvis, play 80s music"; the answer is
    spoken, then the music starts about a second later. "Jarvis, louder / quieter / what's playing / stop".
+
+## One-breath commands, 2026-12-07 (built and flashed on Linux, app only)
+Three patches, all measured on the speaker's serial log (transcripts are logged as `>> ...`):
+- `patches/voiceloop-quiet-notify.patch`: no water-drop chime before a music stream (also after "louder"/"quieter"/station
+  changes, which each start a new stream). Founder: confirmed gone.
+- `patches/voiceloop-wake-preroll.patch`: after "Jarvis" the stock firmware stopped the mic feed and reset the front end
+  until the conversation opened, so speech in that gap was dropped (`afe_audio_engine.cc` UpdateActiveState /
+  ApplyPendingReset). Now the front end keeps running, holds up to 3 s (PSRAM), and sends it first; the 120 ms input pause
+  is skipped; echo cancellation stays on through the hand-over (it was switched off and back on, and re-adapted on the
+  first second of the command). Pre-roll is drained one frame per fetch (the encode queue holds 2 and drops the oldest).
+  Log line: `Pre-roll: N ms sent ahead of live audio` (32-160 ms seen).
+- `patches/voiceloop-silent-wake.patch`: no water-drop chime after "Jarvis"; the blue LED is the only cue. Echo
+  suppression gated speech said over the chime.
+Measured first tries (fresh wake, one breath, "Jarvis turn on/off the kitchen lights"):
+baseline 1/4; pre-roll + chime 1/6; + no chime 1/5 (words arrived but misheard); + echo cancellation kept on **5/7 exact**
+(one more with "Turn" clipped). Follow-ups inside a conversation were exact throughout. Not yet the counted 10.
+Flash at 460800 baud: a 921600 attempt failed with a serial error.
+Rollback images on the Linux box: `~/xiaozhi-silent-wake.bin` (before the AEC change), `~/xiaozhi-preroll.bin`,
+`~/xiaozhi-quiet-notify.bin`, `~/xiaozhi-music-buffer.bin`.
