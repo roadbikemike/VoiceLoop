@@ -106,5 +106,5 @@ class Qwen3STT:
 def make_stt(s):
     """The speech-to-text engine named by the stt_engine setting (default Whisper)."""
     if getattr(s, "stt_engine", "whisper") == "qwen3":
-        return Qwen3STT(s.qwen_asr, s.qwen_aligner, s.whisper_hint)
+        return Qwen3STT(s.qwen_asr, s.qwen_aligner, s.qwen_context)
     return STT(s.whisper, s.whisper_hint)

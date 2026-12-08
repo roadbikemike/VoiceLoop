@@ -42,5 +42,6 @@ def test_the_engine_setting_picks_the_recognizer(monkeypatch):
     monkeypatch.setattr(stt_mod, "STT", lambda repo, hint: ("whisper", repo, hint))
     assert stt_mod.make_stt(_types.SimpleNamespace(stt_engine="whisper", whisper="m", whisper_hint="h")) == ("whisper", "m", "h")
     pytest.importorskip("mlx_qwen3_asr")
-    eng = stt_mod.make_stt(_types.SimpleNamespace(stt_engine="qwen3", qwen_asr="a", qwen_aligner="b", whisper_hint=""))
+    eng = stt_mod.make_stt(_types.SimpleNamespace(stt_engine="qwen3", qwen_asr="a", qwen_aligner="b", qwen_context="Jarvis", whisper_hint="not for qwen"))
     assert isinstance(eng, stt_mod.Qwen3STT) and eng.repo == "a"
+    assert eng.hint == "Jarvis"      # its own hint setting, not Whisper's

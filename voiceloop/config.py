@@ -50,6 +50,7 @@ class Settings:
     stt_engine: str = "whisper"       # whisper (default) or qwen3 (Qwen3-ASR; tested 2026-12-08, see Qwen3STT)
     qwen_asr: str = "Qwen/Qwen3-ASR-1.7B"  # ...its model (0.6B: "Qwen/Qwen3-ASR-0.6B", about 1 GB less memory)
     qwen_aligner: str = "Qwen/Qwen3-ForcedAligner-0.6B"  # ...and the model that times each word
+    qwen_context: str = ""            # ...a hint for what it will hear, e.g. "Jarvis" (it wrote "Nervous"/"Harvest"/"Service" for the wake word; 4 of 50 clips fixed, 2026-12-08); "" = off
     whisper: str = "mlx-community/whisper-large-v3-turbo"
     # Vocabulary hint for Whisper (initial_prompt); "" = off. Off since 2026-12-06: synthetic voices said it helps
     # (tools/stt_bias_test.py: commands 92.7% -> 98.6%), but on the real speaker soft "turn on the kitchen lights" came
