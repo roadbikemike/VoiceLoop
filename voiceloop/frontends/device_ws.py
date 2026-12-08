@@ -44,7 +44,7 @@ from ..speech.opus import Decoder, Encoder
 from ..skills.radio import parse
 from .device_music import PATH as RADIO_PATH, DeviceMusic
 from .device_status import DeviceStatus, Reports, boot_line
-from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, strip_wake
+from .listening import END_RE, STOP_RE, THINK_RE, VAD, WAKE_RE, not_for_me, quiet_but_clear, strip_wake
 
 OTA_PATH, WS_PATH = "/xiaozhi/ota/", "/xiaozhi/v1/"
 SOURCE_PREFIX = "device:"
@@ -404,11 +404,15 @@ class DeviceSession:
             if self.seg.in_speech or self.process_lock.locked() or self.answering():
                 continue
             if time.time() > self.deadline:
-                self.log("conversation over (quiet)")
-                if not self.spoke:  # woke, then nothing usable was said: counts false wakes
-                    self.srv.assistant.event("wake_no_speech", None, "", self.source)
-                await self.finish()
-                return
+                if not self.tried_resume:
+                    self.log("conversation over (quiet)")
+                    if not self.spoke:  # woke, then nothing usable was said: counts false wakes
+                        self.srv.assistant.event("wake_no_speech", None, "", self.source)
+                else:  # the music hand-off was sent and the speaker never closed (blue light stuck, 2026-12-07)
+                    self.log("the speaker ignored the music hand-off; closing")
+                    self.srv.assistant.event("handoff_ignored", None, "", self.source)
+                await self.finish()  # the first time this may hand off to the music and set a new deadline;
+                # keep watching until the connection is really closed
 
     async def finish(self):
         """The conversation is over: hand the speaker back to the music (it closes this connection), else close."""
@@ -462,6 +466,11 @@ class DeviceSession:
                     self.deadline = time.time() + s.no_speech_s
                 return
             why = not_for_me(text, u.voiced_s, u.level, conf, self.my_level, s)
+            if why.startswith("only ") and addressed and quiet_but_clear(text, u.voiced_s, conf, s):
+                self.log(f"(kept quiet speech: {raw!r}; {why}, but confidence {conf:.2f})")
+                self.srv.assistant.event("quiet_rescue", conf, f"{raw[:120]} | voiced {u.voiced_s:.2f}s "
+                                         f"level {u.level:.4f}", self.source)
+                why = ""
             if why:
                 self.log(f"(ignored: {raw!r}; {why})")
                 self.metric(u, "ignored")
@@ -538,7 +547,7 @@ class DeviceSession:
         # (a child talking nearby) is not answered as a follow-up. "Jarvis" starts the next one. The same for any
         # answer that did not ask you something (2026-12-07: a TV after the weather answer became the next question).
         if reply and not interrupted and not self.ws.closed and (
-                command or (self.srv.s.close_after_answer and not asks_you(reply.text))):
+                command or self.srv.s.close_after_answer) and not asks_you(reply.text):  # "on or off?" waits
             await asyncio.sleep(max(0.0, self.play_until - time.time()) + 0.3)
             self.log("command done; closing the conversation" if command else "answered; closing the conversation")
             asyncio.create_task(self.finish())

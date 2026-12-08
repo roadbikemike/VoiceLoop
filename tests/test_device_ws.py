@@ -1002,3 +1002,69 @@ def test_asks_you():
     assert device_ws.asks_you('Did you mean "the porch light?"')
     assert not device_ws.asks_you("It is sunny. Do you want more? No.")
     assert not device_ws.asks_you("")
+
+
+def test_quiet_but_clear_speech_after_waking_is_kept(server):
+    """2026-12-07: "Turn off the kitchen lights." (confidence -0.36) had only 0.13 s counted as speech and was dropped."""
+    srv = server(texts=[("Turn off the kitchen lights.", -0.36)], replies=["Done."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([speech(0.15), silence(0.8)]))
+        return await collect(ws, timeout=2.0)
+    got = run(srv, scenario)
+    assert "stt:Turn off the kitchen lights." in kinds(got)
+    assert any("kept quiet speech" in m for m in srv.logs)
+    srv.assistant.flush_events()
+    assert srv.assistant.db.one("SELECT COUNT(*) AS n FROM events WHERE kind = 'quiet_rescue'")["n"] == 1
+
+
+def test_quiet_rescue_keeps_dropping_noise():
+    from voiceloop.config import Settings
+    from voiceloop.frontends.listening import quiet_but_clear
+    s = Settings()
+    assert quiet_but_clear("Turn off the kitchen lights.", 0.13, -0.36, s)
+    assert not quiet_but_clear("Thank you very much.", 0.13, -0.2, s)       # Whisper's stock hallucination
+    assert not quiet_but_clear("nation France quarterback", 0.13, -7.4, s)  # unsure
+    assert not quiet_but_clear("Stop it.", 0.13, -0.2, s)                   # too few words
+    assert not quiet_but_clear("Turn off the kitchen lights.", 0.03, -0.36, s)  # a click, not speech
+    s.quiet_rescue = False
+    assert not quiet_but_clear("Turn off the kitchen lights.", 0.13, -0.36, s)
+
+
+def test_a_command_that_asks_a_question_keeps_listening(server, monkeypatch):
+    """The home skill asks "Do you want the Kitchen Lights on or off?" for a clipped "the kitchen lights.": the reply
+    must still be heard without "Jarvis"."""
+    from voiceloop.core import Reply
+    srv = server(texts=["the kitchen lights."], replies=["x"])
+    srv.s.followup_s = 30.0
+
+    def handle(text, conv, think=False, cancel=None, on_sentence=None):
+        on_sentence("Do you want the Kitchen Lights on or off?")
+        on_sentence(None)
+        return Reply(text="Do you want the Kitchen Lights on or off?", handled_by="command:home")
+    monkeypatch.setattr(srv.assistant, "handle", handle)
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await _ask(ws)
+        await collect(ws, timeout=3.0)
+        return await collect(ws, until_stops=99, timeout=1.5)
+    assert "closed" not in kinds(run(srv, scenario))
+
+
+def test_a_speaker_that_ignores_the_music_hand_off_is_closed(server, monkeypatch):
+    """2026-12-07: the server sent the music hand-off, the speaker never fetched it or closed, and the connection stayed
+    open (blue light) because nothing watched the hand-off deadline."""
+    fake_av(monkeypatch)
+    monkeypatch.setattr(device_ws, "HELLO_S", 1.0)
+    srv = server()
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        player = srv.assistant._players[device_ws.SOURCE_PREFIX + MAC]
+        await asyncio.to_thread(player.play, "http://radio.example/stream", "Test FM")
+        return await collect(ws, until_stops=99, timeout=6.0)  # say nothing; ignore the notify
+    got = kinds(run(srv, scenario))
+    assert "notify:" in got and got[-1] == "closed", got
+    assert any("ignored the music hand-off" in m for m in srv.logs)

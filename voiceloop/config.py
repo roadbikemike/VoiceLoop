@@ -72,6 +72,9 @@ class Settings:
     # ...unless it is loud and Whisper is sure: a short word ("Stop.") measured 0.10-0.29 s (room speaker, 2026-12-07)
     short_min_s: float = 0.08         # never less than this (a 0.03 s door bang came out as "All right.")
     short_loud_level: float = 0.009   # as loud as real speech on the speaker (noise clips: mostly 0.001-0.006)
+    quiet_rescue: bool = True         # addressed speech Whisper is sure of is kept even if little of it counted as speech
+    quiet_rescue_confidence: float = -0.6  # ...at least this sure (your clean commands: -0.3 to -0.57)
+    quiet_rescue_words: int = 3       # ...and at least this many words
     short_min_confidence: float = -1.0
     # storage
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")

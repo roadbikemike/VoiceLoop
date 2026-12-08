@@ -57,6 +57,18 @@ def not_for_me(text, voiced_s, level, conf, my_level, s, strict=False):
     return ""
 
 
+def quiet_but_clear(text, voiced_s, conf, s):
+    """Speech the voice detector undercounts (quiet, from across the room) but Whisper is sure of: kept when the
+    clip was addressed to me. 2026-12-07: "Turn off the kitchen lights." at confidence -0.36 had only 0.13 s counted
+    as speech and was dropped as noise; of 95 clips dropped that day, it was the only one this would have kept."""
+    if not s.quiet_rescue:
+        return False
+    norm = re.sub(r"[^a-z ]", "", text.lower()).strip()
+    words = norm.split()
+    return (conf >= s.quiet_rescue_confidence and len(words) >= s.quiet_rescue_words and voiced_s >= s.short_min_s
+            and norm not in HALLUCINATIONS and not repeats(words))
+
+
 # "Jarvis, what's the weather?" said in one breath: the device sends the wake word audio first.
 WAKE_RE = re.compile(r"^\W*(?:(?:hey|hi|ok|okay)\W+)?jarvis\b[\s,.!?;:-]*", re.I)
 

@@ -63,6 +63,9 @@
 # min_voiced_s = 0.3    # less speech than this in a clip = noise
 # short_min_s = 0.08    # ...but a loud, clear short word ("Stop.") counts down to this
 # short_loud_level = 0.009
+# quiet_rescue = true            # keep quiet speech (little counted as speech) when addressed and Whisper is sure
+# quiet_rescue_confidence = -0.6
+# quiet_rescue_words = 3
 # short_min_confidence = -1.0
 
 # --- storage ---
