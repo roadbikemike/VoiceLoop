@@ -20,7 +20,8 @@ class STT:
         about -1 it is usually guessing, e.g. at distant or overlapping speech)."""
         with self.lock:
             r = self._whisper.transcribe(np.asarray(audio, np.float32), path_or_hf_repo=self.repo, language="en",
-                                         condition_on_previous_text=False, initial_prompt=self.hint)
+                                         condition_on_previous_text=False, initial_prompt=self.hint,
+                                         temperature=0.0)
         segs = r.get("segments") or []
         n = sum(len(sg.get("tokens") or [1]) for sg in segs)
         conf = sum(sg.get("avg_logprob", 0.0) * len(sg.get("tokens") or [1]) for sg in segs) / n if n else 0.0
@@ -33,7 +34,7 @@ class STT:
         with self.lock:
             r = self._whisper.transcribe(np.asarray(audio, np.float32), path_or_hf_repo=self.repo, language="en",
                                          condition_on_previous_text=False, initial_prompt=self.hint,
-                                         word_timestamps=True)
+                                         temperature=0.0, word_timestamps=True)
         segs = r.get("segments") or []
         n = sum(len(sg.get("tokens") or [1]) for sg in segs)
         conf = sum(sg.get("avg_logprob", 0.0) * len(sg.get("tokens") or [1]) for sg in segs) / n if n else 0.0

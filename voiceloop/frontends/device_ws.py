@@ -54,7 +54,8 @@ LEAD_S = 0.4       # send the voice this far ahead of playback: covers Wi-Fi hic
 BARGE_IN_S = 0.4   # talking over an answer must last this long (seconds of speech) to be checked at all
 HELLO_S = 10.0     # the speaker gives up if our hello takes longer
 REACH_CHUNKS = int(1.5 * 16000) // 512  # how far back a wake detection may pull the start of the command clip
-WAKE_TOL_S = 0.2   # wake contract: speech that ends this long after the detection point is still the wake word
+WAKE_TOL_S = 0.2  # wake contract: speech that ends this long after the detection point is still the wake word
+REREAD_CONF = -2.0  # a read this unsure is read once more before the server asks you to repeat
 ONE_WORD_S = 0.7   # a single word this short right after the wake word is the wake word itself
 MAX_FOLLOWUPS = 2  # answers to speech without "Jarvis" in a row; then the conversation ends (room chatter)
 
@@ -590,6 +591,18 @@ class DeviceSession:
                 raw, conf, words = await asyncio.to_thread(self.srv.stt.transcribe_words, u.audio)
             else:
                 raw, conf = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
+            if conf < REREAD_CONF:
+                # Whisper sometimes samples garbage on a clip it reads fine the next time (2026-12-08: one invisible
+                # character at -4.67; the same audio re-read gave "Turn on the kitchen light." at -0.95). Read once more
+                # and keep the surer read.
+                if guided and hasattr(self.srv.stt, "transcribe_words"):
+                    raw2, conf2, words2 = await asyncio.to_thread(self.srv.stt.transcribe_words, u.audio)
+                else:
+                    raw2, conf2 = await asyncio.to_thread(self.srv.stt.transcribe_scored, u.audio)
+                    words2 = []
+                self.log(f"(re-read: {raw!r} at {conf:.2f} -> {raw2!r} at {conf2:.2f})")
+                if conf2 > conf:
+                    raw, conf, words = raw2, conf2, words2
             stt_s = time.time() - t
             save_clip(u, raw, conf)
             u.conf, u.raw, u.noise = conf, raw, noise_floor(u.audio)

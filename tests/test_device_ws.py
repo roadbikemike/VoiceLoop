@@ -624,7 +624,7 @@ def test_without_wake_word_audio_the_first_words_are_answered_and_count_as_addre
 
 def test_after_asking_again_faint_room_noise_is_not_taken_as_the_repeat(server):
     """2026-12-06: after "Sorry, I didn't catch that", a faint "Thank you." (level 0.003) was answered."""
-    srv = server(texts=[("Meteorit", -6.57), ("What time is it?", -0.4)], replies=["Noon."])
+    srv = server(texts=[("Meteorit", -6.57), ("Meteorit", -6.0), ("What time is it?", -0.4)], replies=["Noon."])
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
@@ -636,9 +636,34 @@ def test_after_asking_again_faint_room_noise_is_not_taken_as_the_repeat(server):
     assert not any(isinstance(m, dict) and m.get("type") == "stt" for m, _ in got) and srv.assistant.llm.calls == []
 
 
+def test_a_garbage_read_is_read_again_before_asking_you_to_repeat(server):
+    """2026-12-08: one invisible character at -4.67 for a clip that re-read as "Turn on the kitchen light." at -0.95."""
+    srv = server(texts=[("\u202b", -4.67), ("What time is it?", -0.5)], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([silence(0.3), speech(1.0), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert srv.assistant.llm.calls and srv.stt.texts == []
+    rows = [json.loads(line) for line in open(srv.s.speaker_metrics_file)]
+    assert [r["outcome"] for r in rows] == ["llm"] and rows[0]["heard"] == "What time is it?"
+
+
+def test_a_confident_read_is_not_read_twice(server):
+    srv = server(texts=[("What time is it?", -0.5), "unused"], replies=["Noon."])
+
+    async def scenario(client):
+        ws, _ = await connect(client, srv)
+        await send_audio(ws, np.concatenate([silence(0.3), speech(1.0), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    run(srv, scenario)
+    assert srv.stt.texts == ["unused"]
+
+
 def test_each_utterance_is_measured_without_keeping_audio(server):
     """For comparing firmware builds by day: level, room noise, confidence, what was heard, outcome. No audio."""
-    srv = server(texts=[("Meteorit", -6.57), "What time is it?"], replies=["Noon."])
+    srv = server(texts=[("Meteorit", -6.57), ("Meteorit", -6.0), "What time is it?"], replies=["Noon."])
 
     async def scenario(client):
         ws, _ = await connect(client, srv)
