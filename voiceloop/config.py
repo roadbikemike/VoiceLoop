@@ -38,6 +38,7 @@ class Settings:
     device_host: str = "0.0.0.0"      # listen on every network; firewall it to the speakers' network
     device_ids: list = field(default_factory=list)  # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
     save_clips: int = 0  # keep the last N utterance recordings in data/clips (local only, for diagnosing bad pickup); 0 = off
+    radio_cache_file: str = os.path.join(HERE, "data", "radio_cache.json")  # the last station search per request, used when the radio directory is down; "" = off
     speaker_metrics_file: str = os.path.join(HERE, "data", "speaker_metrics.jsonl")  # per utterance: level, noise, confidence, outcome (no audio); "" = off
     keep_warm_min: float = 5          # room-speaker server: refresh Whisper, the voice and the model every N minutes so the
                                       # Mac doesn't swap them out while idle (8 s + 20 s first answer, 2026-12-07); 0 = off
@@ -121,7 +122,7 @@ def load(path=os.path.join(HERE, "config.toml"), environ=os.environ):
     if s.db_path != ":memory:" and not os.path.isabs(s.db_path):
         s.db_path = os.path.join(HERE, s.db_path)  # relative paths are relative to the project folder
     for name in ("ha_token_file", "device_secret_file", "mcp_key_file", "telegram_env", "speaker_metrics_file",
-                 "device_reports_file", "music_levels_file"):
+                 "device_reports_file", "music_levels_file", "radio_cache_file"):
         if getattr(s, name) and not os.path.isabs(getattr(s, name)):
             setattr(s, name, os.path.join(HERE, getattr(s, name)))
     return s

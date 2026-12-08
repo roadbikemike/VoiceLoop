@@ -11,7 +11,9 @@ skipped for the next one (measured 2026-11-30: 1 of the top 5 "80s" stations was
 """
 import difflib
 import json
+import os
 import re
+import time
 import urllib.parse
 import urllib.request
 
@@ -21,6 +23,9 @@ from ._route import decide
 HOSTS = ("de1.api.radio-browser.info", "de2.api.radio-browser.info", "fi1.api.radio-browser.info")
 AGENT = "VoiceLoop/0.1"
 TRIES = 5  # stations tried before giving up
+HOST_TIMEOUT_S = 8  # one directory mirror (2026-12-08: a slow one answered in 6-7 s, the old 6 s gave up on it)
+LOOKUP_S = 16       # all mirrors together: a voice command can't wait longer
+CACHE_ENTRIES = 200
 
 DECADES = {"fifties": "50s", "sixties": "60s", "seventies": "70s", "eighties": "80s", "nineties": "90s"}
 SYNONYMS = {"xmas": "christmas",  # moods -> a genre the directory knows (trap R10: "upbeat" found nothing)
@@ -167,26 +172,67 @@ def close_enough(query, candidate):
 
 
 class Directory:
-    """Radio Browser search (read-only). Returns [{name, url, tags, clickcount}]."""
+    """Radio Browser search (read-only). Returns [{name, url, tags, clickcount}]. With a cache file, each search that
+    found stations is kept there, and when the directory can't be reached the last result for the same words is
+    used (2026-12-08: the public mirrors timed out and 503'd for minutes; "play 80s" failed three times)."""
+
+    def __init__(self, cache_file=None):
+        self.cache_file = cache_file
 
     def _get(self, path, params):
-        last = None
+        last, t0 = None, time.time()
         for host in HOSTS:
+            if time.time() - t0 > LOOKUP_S:
+                break
             url = f"https://{host}{path}?" + urllib.parse.urlencode(params)
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": AGENT})
-                with urllib.request.urlopen(req, timeout=6) as r:
+                with urllib.request.urlopen(req, timeout=HOST_TIMEOUT_S) as r:
                     return json.load(r)
             except Exception as e:  # try the next mirror
                 last = e
         raise ConnectionError(f"radio directory unreachable: {last}")
 
     def search(self, terms):
+        key = " ".join(terms)
         base = {"hidebroken": "true", "order": "votes", "reverse": "true", "limit": "60"}
-        rows = self._get("/json/stations/search", {**base, "tagList": ",".join(terms)})
-        if not rows:  # no station has all the tags: try the words as a name ("play NPR", "play Heart 80s")
-            rows = self._get("/json/stations/search", {**base, "name": " ".join(terms)})
-        return self._rows(rows)
+        try:
+            rows = self._get("/json/stations/search", {**base, "tagList": ",".join(terms)})
+            if not rows:  # no station has all the tags: try the words as a name ("play NPR", "play Heart 80s")
+                rows = self._get("/json/stations/search", {**base, "name": " ".join(terms)})
+        except ConnectionError:
+            kept = self._cache().get(key)
+            if not kept:
+                raise
+            return kept
+        rows = self._rows(rows)
+        if rows:
+            self._keep(key, rows)
+        return rows
+
+    def _cache(self):
+        try:
+            with open(self.cache_file) as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _keep(self, key, rows):
+        if not self.cache_file:
+            return
+        try:
+            data = self._cache()
+            data.pop(key, None)
+            data[key] = rows  # newest last
+            for old in list(data)[:-CACHE_ENTRIES]:
+                del data[old]
+            os.makedirs(os.path.dirname(self.cache_file) or ".", exist_ok=True)
+            tmp = self.cache_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.cache_file)
+        except Exception:
+            pass  # a cache that can't be written never stops the music
 
     def suggest(self, query):
         """The closest known genre tag or station-name phrase to a query that found nothing: "greatful dead" ->
@@ -227,7 +273,7 @@ class Radio(Skill):
 
     def __init__(self, ctx):
         super().__init__(ctx)
-        self.directory = Directory()
+        self.directory = Directory(getattr(ctx.settings, "radio_cache_file", "") or None)
         self.results = {}  # source -> (query, ranked stations, index of the one playing)
 
     def player(self, source):

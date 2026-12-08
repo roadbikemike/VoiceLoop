@@ -427,3 +427,47 @@ def test_router_none_or_no_player_does_nothing(setup):
 def test_router_louder_with_nothing_playing_goes_to_the_model(setup):
     r, p = setup
     assert r.before_llm(routed("turn it up", "louder")) is None
+
+
+# ----- the radio directory is down (2026-12-08) -----
+def test_a_down_directory_falls_back_to_the_last_result_for_the_same_words(tmp_path, monkeypatch):
+    from voiceloop.skills import radio as radio_mod
+    cache = str(tmp_path / "radio_cache.json")
+    d = radio_mod.Directory(cache)
+    rows = [{"name": "SomaFM Underground 80s", "url": "https://x/u80s", "url_resolved": "https://x/u80s", "tags": "80s"}]
+    monkeypatch.setattr(d, "_get", lambda path, params: rows)
+    first = d.search(["80s"])
+    assert first and first[0]["name"] == "SomaFM Underground 80s"
+
+    def down(path, params):
+        raise ConnectionError("radio directory unreachable: timed out")
+    monkeypatch.setattr(d, "_get", down)
+    assert d.search(["80s"]) == first                      # same words: the kept result
+    with pytest.raises(ConnectionError):
+        d.search(["polka"])                                # never searched: still an error, not a made-up list
+
+
+def test_no_cache_file_means_no_fallback(monkeypatch):
+    from voiceloop.skills import radio as radio_mod
+    d = radio_mod.Directory(None)
+
+    def down(path, params):
+        raise ConnectionError("down")
+    monkeypatch.setattr(d, "_get", down)
+    with pytest.raises(ConnectionError):
+        d.search(["80s"])
+
+
+def test_the_lookup_gives_up_after_its_total_time(monkeypatch):
+    from voiceloop.skills import radio as radio_mod
+    calls, now = [], [0.0]
+    monkeypatch.setattr(radio_mod.time, "time", lambda: now[0])
+
+    def slow(req, timeout):
+        calls.append(timeout)
+        now[0] += radio_mod.LOOKUP_S + 1                   # the first mirror ate the whole budget
+        raise TimeoutError("slow")
+    monkeypatch.setattr(radio_mod.urllib.request, "urlopen", slow)
+    with pytest.raises(ConnectionError):
+        radio_mod.Directory()._get("/x", {})
+    assert calls == [radio_mod.HOST_TIMEOUT_S]

@@ -32,6 +32,7 @@
 # device_host = "0.0.0.0"    # listen on every network; firewall it to the speakers' network
 # device_ids = []    # MAC addresses allowed to connect, e.g. ["aa:bb:cc:dd:ee:ff"]
 # save_clips = 0    # >0: keep the last N utterance recordings in data/clips for diagnosing bad pickup (local only; delete after)
+# radio_cache_file = "data/radio_cache.json"    # the last station search per request, used when the radio directory is down; "" = off
 # speaker_metrics_file = "data/speaker_metrics.jsonl"    # per utterance: level, noise, confidence, what was heard, outcome (no audio); "" = off
 # keep_warm_min = 5    # room-speaker server: refresh Whisper, the voice and the model every N minutes while idle; 0 = off
 # device_reports_file = "data/device_reports.json"    # each speaker's last start-up report (firmware, Wi-Fi), for "speaker status"; "" = off
