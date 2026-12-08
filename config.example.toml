@@ -74,6 +74,8 @@
 # wake_rescue_confidence = -0.8
 # wake_rescue_min_s = 0.3
 # wake_rescue_after_s = 3.0
+# vad_gain_after_wake = 6.0      # the voice detector hears the audio this much louder after "Jarvis" (Whisper reads the original); 1 = off
+# vad_gain_window_s = 6.0        # ...for this long after the wake detection
 # short_min_confidence = -1.0
 
 # --- storage ---

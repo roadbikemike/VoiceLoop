@@ -119,12 +119,18 @@ class Segmenter:
         self.start_n = self.voice_end_n = 0
         self.hist = []                     # (stream position, chunk) of the last ~1.5 s, for reach_back
         self.reach_n = None                # wake contract: the next utterance starts no later than this position
+        self.gain, self.gain_from, self.gain_to = 1.0, 0, 0  # the detector hears this much louder between these positions
 
     def reach_back(self, n):
         """The speaker said the wake word was detected at stream position n: the command follows it, so the next
         utterance must include everything from n on, even if the detector fires late on a soft first word
         (2026-12-08: "Turn" lost, "on the kitchen lights" heard)."""
         self.reach_n = n
+
+    def boost(self, gain, from_n, to_n):
+        """Quiet commands right after the wake word: the detector (not Whisper) hears the stream `gain` times louder
+        between these stream positions (2026-12-08: 0.1 s of a command detected -> 0.4-0.8 s, room noise still silent)."""
+        self.gain, self.gain_from, self.gain_to = gain, from_n, to_n
 
     @property
     def in_speech(self):
@@ -136,7 +142,10 @@ class Segmenter:
         while len(self.pending) >= VAD.N:
             chunk, self.pending = self.pending[:VAD.N], self.pending[VAD.N:]
             at, self.consumed = self.consumed, self.consumed + VAD.N  # `at`: stream position of this chunk
-            voiced = self.vad(chunk) > 0.5
+            heard = chunk
+            if self.gain != 1.0 and at + VAD.N > self.gain_from and at < self.gain_to:
+                heard = np.clip(chunk * self.gain, -1.0, 1.0)
+            voiced = self.vad(heard) > 0.5
             self.hist = (self.hist + [(at, chunk)])[-REACH_CHUNKS:]
             if self.seg is None:
                 if not voiced:
@@ -443,6 +452,9 @@ class DeviceSession:
                          "uptime_ms": m.get("uptime_ms")}
             if self.srv.s.wake_reach_back:
                 self.seg.reach_back(int(self.wake["detect_ms"] * UP_RATE / 1000))
+            if self.srv.s.vad_gain_after_wake != 1.0:
+                n = int(self.wake["detect_ms"] * UP_RATE / 1000)
+                self.seg.boost(self.srv.s.vad_gain_after_wake, n, n + int(self.srv.s.vad_gain_window_s * UP_RATE))
             self.log(f"wake at {self.wake['detect_ms']:.0f} ms in the stream (word {m.get('word_ms')} ms, "
                      f"speaker uptime {m.get('uptime_ms')} ms)")
         elif kind == "audio_gap" and self.contract:  # frames were dropped on the speaker: keep the positions true

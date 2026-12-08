@@ -1290,6 +1290,42 @@ def test_reach_back_keeps_a_soft_first_word_the_detector_missed():
     assert len(out) == 2 and abs(out[1].start_n - 1.2 * n) < 600 and late.reach_n is None
 
 
+class LoudnessVAD:
+    """Hears speech when a chunk's peak is above a level: like a detector that needs more volume than a quiet command has."""
+    def __call__(self, chunk):
+        return 1.0 if float(np.abs(chunk).max()) > 0.05 else 0.0
+
+
+def test_the_detector_hears_quiet_speech_louder_only_after_the_wake_but_whisper_gets_the_original():
+    n = 16000
+    quiet = (speech(1.0) * 0.01).astype(np.float32)
+    peak = float(np.abs(quiet).max())
+    assert peak < 0.05 < peak * 20                    # too quiet as is; loud enough at a gain of 20
+    stream = np.concatenate([silence(0.3), quiet, silence(0.8)])
+    plain = Segmenter(LoudnessVAD(), silence_s=0.4).feed(stream, 0.0)
+    boosted = Segmenter(LoudnessVAD(), silence_s=0.4)
+    boosted.boost(20.0, int(0.3 * n), int(6.3 * n))
+    got = boosted.feed(stream, 0.0)
+    assert plain == [] and len(got) == 1
+    assert float(np.abs(got[0].audio).max()) <= peak + 1e-6          # the clip is the original audio, not the boosted one
+    late = Segmenter(LoudnessVAD(), silence_s=0.4)                   # the window is over: back to normal hearing
+    late.boost(20.0, 0, int(0.2 * n))
+    assert late.feed(stream, 0.0) == []
+
+
+def test_a_wake_turns_on_the_detector_gain_for_its_window(server):
+    srv = server(texts=[])
+    seen = {}
+
+    async def scenario(client):
+        await connect_contract(client, srv, detect_ms=500)
+        await asyncio.sleep(0.3)
+        seg = next(iter(srv.sessions.values())).seg
+        seen.update(gain=seg.gain, frm=seg.gain_from, to=seg.gain_to)
+    run(srv, scenario)
+    assert seen == {"gain": 6.0, "frm": 8000, "to": 8000 + 6 * 16000}
+
+
 def test_level_is_measured_after_the_wake_word():
     """2026-12-08: the tail of "Jarvis" (0.05) at the start of the clip was learned as the user's level; the quiet
     command after it (0.005) was then dropped as "too quiet, probably someone else"."""

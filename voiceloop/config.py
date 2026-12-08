@@ -83,6 +83,8 @@ class Settings:
     wake_rescue_confidence: float = -0.8  # ...at least this sure (measured 2026-12-08: your quiet corner commands read -0.4 to -0.75)
     wake_rescue_min_s: float = 0.3    # ...with at least this long above the room after the wake detection
     wake_rescue_after_s: float = 3.0  # no clip by this long after the wake: read the audio since the detection anyway
+    vad_gain_after_wake: float = 6.0  # the voice detector hears the audio this much louder after "Jarvis" (Whisper still reads the original); 1 = off. Measured 2026-12-08: your quiet commands 0.1 s -> 0.4-0.8 s detected, room noise still silent
+    vad_gain_window_s: float = 6.0    # ...for this long after the wake detection
     short_min_confidence: float = -1.0
     # storage
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")
