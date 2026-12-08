@@ -1185,3 +1185,16 @@ def test_a_wake_word_stamped_too_late_is_still_stripped_by_its_exact_text(server
         await send_audio(ws, np.concatenate([speech(2.2), silence(0.8)]))
         return await collect(ws, timeout=3.0)
     assert "stt:what time is it?" in kinds(run(srv, scenario))
+
+
+def test_the_wake_contract_can_be_turned_off_for_a_comparison(server):
+    srv = server(texts=["Turn on the kitchen lights."], replies=["Done."])
+    srv.s.wake_contract = False
+
+    async def scenario(client):
+        ws = await connect_contract(client, srv, detect_ms=700)
+        await send_audio(ws, np.concatenate([speech(0.8), silence(0.8)]))
+        return await collect(ws, timeout=3.0)
+    got = run(srv, scenario)
+    assert any(k.startswith("stt:") for k in kinds(got))
+    assert not any("by position" in m or "wake contract" in m for m in srv.logs)  # the old text path ran

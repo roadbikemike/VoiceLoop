@@ -373,7 +373,7 @@ class DeviceSession:
         kind = m.get("type")
         if kind == "hello":
             self.hello = True
-            self.contract = int(m.get("wake_contract") or 0)
+            self.contract = int(m.get("wake_contract") or 0) if self.srv.s.wake_contract else 0
             if self.contract:
                 self.log(f"wake contract {self.contract}: the speaker says where it detected the wake word")
             self.srv.assistant.on_wake(self.source)  # the connection is the wake (the firmware sends no "detect" now)

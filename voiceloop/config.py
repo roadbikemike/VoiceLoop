@@ -63,6 +63,7 @@ class Settings:
     no_speech_s: float = 5.0          # give up if you say nothing after the chime
     max_s: float = 20.0               # longest question
     followup_s: float = 8.0           # follow-up window without the wake word (0 = always say hey jarvis)
+    wake_contract: bool = True        # use the speaker's wake message to cut the wake word by position (false = text only)
     close_after_answer: bool = True   # an answer ends the conversation unless it asked you something (a TV in the room kept it open)
     barge_in_needs_wake: bool = True  # while it is answering, only "Jarvis ..." interrupts, not any speech (a TV cut answers off)
     followup_level: float = 0.5       # a follow-up must be at least this loud vs the voice that woke it (0.35 before 2026-12-06)
@@ -82,7 +83,7 @@ class Settings:
 
 ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice", "KOKORO_SPEED": "kokoro_speed",
-       "FOLLOWUP_S": "followup_s", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
+       "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",
        "THINK_BUDGET": "think_budget_s", "HA_URL": "ha_url"}
 
