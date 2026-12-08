@@ -111,7 +111,7 @@ def test_the_speaker_server_starts_the_telegram_listener(monkeypatch):
     monkeypatch.setattr(device_ws, "Assistant", Thing)
     monkeypatch.setattr(device_ws, "DeviceServer", Thing)
     monkeypatch.setattr(device_ws.web, "run_app", lambda *a, **k: None)
-    monkeypatch.setitem(sys.modules, "voiceloop.speech.stt", types.SimpleNamespace(STT=Thing))
+    monkeypatch.setitem(sys.modules, "voiceloop.speech.stt", types.SimpleNamespace(STT=Thing, make_stt=lambda s: Thing()))
     monkeypatch.setitem(sys.modules, "voiceloop.speech.tts", types.SimpleNamespace(TTS=Thing))
     monkeypatch.setattr(telegram_bridge, "start", lambda assistant, log=print: started.append(assistant))
     monkeypatch.setattr(sys, "argv", ["device_ws"])

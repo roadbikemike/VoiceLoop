@@ -46,6 +46,9 @@ class Settings:
     music_levels_file: str = os.path.join(HERE, "data", "music_levels.json")  # each speaker's music level, kept across restarts; "" = off
     device_secret_file: str = os.path.join(HERE, "data", "device_secret.txt")  # made on first run; device tokens
     # speech
+    stt_engine: str = "whisper"       # whisper (default) or qwen3 (Qwen3-ASR; tested 2026-12-08, see Qwen3STT)
+    qwen_asr: str = "Qwen/Qwen3-ASR-1.7B"  # ...its model (0.6B: "Qwen/Qwen3-ASR-0.6B", about 1 GB less memory)
+    qwen_aligner: str = "Qwen/Qwen3-ForcedAligner-0.6B"  # ...and the model that times each word
     whisper: str = "mlx-community/whisper-large-v3-turbo"
     # Vocabulary hint for Whisper (initial_prompt); "" = off. Off since 2026-12-06: synthetic voices said it helps
     # (tools/stt_bias_test.py: commands 92.7% -> 98.6%), but on the real speaker soft "turn on the kitchen lights" came
@@ -90,7 +93,7 @@ class Settings:
     db_path: str = os.path.join(HERE, "data", "voiceloop.db")
 
 
-ENV = {"VOICE_MODEL": "model", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
+ENV = {"VOICE_MODEL": "model", "STT_ENGINE": "stt_engine", "WAKE_THRESHOLD": "wake_threshold", "SILENCE_MS": "silence_ms",
        "SAY_VOICE": "say_voice", "SPEAK": "speak", "TTS": "tts", "KOKORO_VOICE": "kokoro_voice", "KOKORO_SPEED": "kokoro_speed",
        "FOLLOWUP_S": "followup_s", "WAKE_CONTRACT": "wake_contract", "WAKE_REACH_BACK": "wake_reach_back", "KEEP_DECODER": "keep_decoder", "WAKE_RESCUE": "wake_rescue", "TOOLS": "use_tools", "HOME_CITY": "home_city", "MUSIC_OUTPUT": "music_output","MCP_URL": "mcp_url",
        "MEMORY": "use_memory", "VOICELOOP_DB": "db_path",

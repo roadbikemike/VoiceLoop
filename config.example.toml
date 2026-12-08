@@ -40,6 +40,9 @@
 # device_secret_file = "data/device_secret.txt"    # made on first run; device tokens are derived from it
 
 # --- speech ---
+# stt_engine = "whisper"          # whisper (default) or qwen3 (Qwen3-ASR; needs: pip install mlx-qwen3-asr)
+# qwen_asr = "Qwen/Qwen3-ASR-1.7B"  # ...its model (0.6B: "Qwen/Qwen3-ASR-0.6B", about 1 GB less memory)
+# qwen_aligner = "Qwen/Qwen3-ForcedAligner-0.6B"
 # whisper = "mlx-community/whisper-large-v3-turbo"
 # whisper_hint = ""    # words Whisper should expect, e.g. "Jarvis, play Christmas music. Stop the music." ("" = off; off: it made soft speech into "play.")
 # tts = "kokoro"    # kokoro or say

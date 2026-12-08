@@ -954,7 +954,7 @@ def keep_warm(server, assistant, stt, tts, minutes, log, stop=None):
 
 
 def main():
-    from ..speech.stt import STT
+    from ..speech.stt import make_stt
     from ..speech.tts import TTS
     s = config.load()
     with_headset = "--with-headset" in sys.argv[1:]
@@ -963,7 +963,7 @@ def main():
               "device_ids in config.toml and restart.", flush=True)
     assistant = Assistant(s, log=lambda m: print(f"  {m}", flush=True))
     print("Loading (Whisper, voice, LLM)...", flush=True)
-    stt, tts = STT(s.whisper, s.whisper_hint), TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed)
+    stt, tts = make_stt(s), TTS(s.tts, s.kokoro_voice, s.say_voice, s.kokoro_speed)
     stt.warm()
     tts.warm()
     server = DeviceServer(s, assistant, stt, tts)
