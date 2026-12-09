@@ -75,4 +75,4 @@ Unknown going in: whether the Korvo-2's echo cancellation hears "Jarvis" over it
   high/low/later questions via a router field). Ask before building.
 - Whisper's "Thank you." from near-silence was answered ("Not at all.") at level 0.003. Possible tightening; ask first.
 - Volume of the normal voice: the firmware has `self.audio_speaker.set_volume` (MCP) and saves `output_volume`; unbuilt.
-- Always: privacy scan before every push (public repo); `config.toml` and the built image are never committed.
+- Always: follow `CLAUDE.md` in the repo root before every push (public repo: noreply email, pre-push hook installed via `sh tools/install_hooks.sh`, never `--no-verify`); `config.toml` and the built image are never committed.

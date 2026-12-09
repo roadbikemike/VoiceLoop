@@ -44,7 +44,7 @@ The board can run from the UART cable alone for flashing and the LED test. For l
 
 ## Rules for Claude on the Linux box
 Flash and report only. Do not change the wake word, add alerts, or build the parked ideas without an explicit go
-(see the memory note "VoiceLoop: speaker first, then alerts"). Run the privacy scan before any push to the public repo.
+(see the memory note "VoiceLoop: speaker first, then alerts"). Follow `CLAUDE.md` in the repo root before any push to this public repo: noreply git email, `sh tools/install_hooks.sh` once per clone, never `--no-verify`.
 
 ## Learned 2026-12-06 (first flash from Linux)
 - **Building on Linux works** with ESP-IDF v6.1, but under **Python 3.13**, not 3.15 (a package has no 3.15 wheel and needs gcc).
