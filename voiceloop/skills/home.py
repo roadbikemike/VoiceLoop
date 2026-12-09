@@ -192,7 +192,9 @@ class Home(Skill):
                 "read it. But a request that sounds like switching one of those devices and that the command did not "
                 "act on (words missing, misheard, or \"them\" with no device) was not heard properly, not refused: "
                 "never say you can't control it; say you didn't catch that and ask for the full command, like "
-                f"\"turn off the {(self.ctx.settings.ha_writable or ['kitchen lights'])[0]}\". Don't ask yes or no.")
+                f"\"turn off the {(self.ctx.settings.ha_writable or ['kitchen lights'])[0]}\". Don't ask yes or no. Never offer "
+                "to switch something or ask whether they want it switched: a \"yes\" can't do it, only their own full "
+                "command does (2026-12-08: \"Would you like me to turn them on?\", then \"yes\" got \"I can only read them\").")
 
     # ----- switching -----
     def commands(self, turn):

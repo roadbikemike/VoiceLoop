@@ -384,3 +384,4 @@ def test_prompt_asks_to_repeat_instead_of_refusing_a_switch_it_didnt_hear(make):
     if p is None:
         p = next(s for s in a.skills if s.name == "home").prompt()
     assert "didn't catch" in p and "turn off the kitchen lights" in p.lower() and "Never say you switched" in p
+    assert "Never offer to switch" in p       # 2026-12-08: it asked "Would you like me to turn them on?", then "yes" went nowhere
